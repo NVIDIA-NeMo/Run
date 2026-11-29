@@ -271,8 +271,6 @@ class SlurmExecutor(Executor):
         "exclude",
         "gres",
         "exclusive",
-        "array",
-        "additional-parameters",
         "container-image",
         "container-mounts",
         "container-workdir",
@@ -503,7 +501,12 @@ class SlurmExecutor(Executor):
             add_quotes.append("container-env")
         args = []
         for arg, value in _arg_dict.items():
-            if arg in add_quotes:
+            # Boolean options like --exclusive are bare flags; srun rejects =True/=False.
+            if value is True:
+                args.append(f"--{arg}")
+            elif value is False:
+                continue
+            elif arg in add_quotes:
                 args.append(f"--{arg}={shlex.quote(value)}")
             else:
                 args.append(f"--{arg}={value}")
