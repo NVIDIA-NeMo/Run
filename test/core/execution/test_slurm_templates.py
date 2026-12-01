@@ -915,3 +915,23 @@ class TestSlurmBatchRequest:
         # Should have nvidia-smi monitoring
         assert "nvidia-smi" in sbatch_script
         assert "--overlap" in sbatch_script
+
+    def test_requeue_is_requested_in_script_by_default(self, dummy_slurm_request_with_artifact):
+        dummy_slurm_request, _ = dummy_slurm_request_with_artifact
+        sbatch_script = dummy_slurm_request.materialize()
+        assert sbatch_script.count("#SBATCH --requeue\n") == 1
+        assert "--no-requeue" not in sbatch_script
+
+    @pytest.mark.parametrize("key", ["no_requeue", "no-requeue"])
+    def test_no_requeue_replaces_default_requeue(self, dummy_slurm_request_with_artifact, key):
+        dummy_slurm_request, _ = dummy_slurm_request_with_artifact
+        dummy_slurm_request.executor.additional_parameters = {key: True}
+        sbatch_script = dummy_slurm_request.materialize()
+        assert "#SBATCH --no-requeue\n" in sbatch_script
+        assert "#SBATCH --requeue" not in sbatch_script
+
+    def test_explicit_requeue_is_not_duplicated(self, dummy_slurm_request_with_artifact):
+        dummy_slurm_request, _ = dummy_slurm_request_with_artifact
+        dummy_slurm_request.executor.additional_parameters = {"requeue": True}
+        sbatch_script = dummy_slurm_request.materialize()
+        assert sbatch_script.count("#SBATCH --requeue") == 1
