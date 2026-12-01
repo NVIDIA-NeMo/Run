@@ -7,10 +7,16 @@ on:
 
 jobs:
   format:
+    permissions:
+      contents: read
     uses: ./.github/workflows/ruff-format.yml
   lint:
+    permissions:
+      contents: read
     uses: ./.github/workflows/ruff-lint.yml
   test:
+    permissions:
+      contents: read
     uses: ./.github/workflows/test.yml
   tag:
     name: Run Tests and Create Nightly Tag

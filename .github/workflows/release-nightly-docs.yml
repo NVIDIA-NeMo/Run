@@ -20,6 +20,8 @@ on:
 
 jobs:
   call-release-docs:
+    permissions:
+      contents: read
     uses: ./.github/workflows/release-docs.yml
     with:
       dry-run: false
