@@ -23,4 +23,6 @@ on:
 
 jobs:
   copyright-check:
+    permissions:
+      contents: read
     uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_copyright_check.yml@a8006e87bff5bce54336c3e1e8571563ac70d88e # v0.54.4
