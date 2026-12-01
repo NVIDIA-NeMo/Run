@@ -11,6 +11,7 @@
 #SBATCH --ntasks-per-node=8
 #SBATCH --open-mode=append
 #SBATCH --output=/root/experiment/sample_job/sbatch_account-account.sample_job-0_%j.out
+#SBATCH --requeue
 #SBATCH --time=00:10:00
 #SBATCH hetjob
 #SBATCH --account=account
@@ -19,6 +20,7 @@
 #SBATCH --ntasks-per-node=1
 #SBATCH --open-mode=append
 #SBATCH --output=/root/experiment/sample_job/sbatch_account-account.sample_job-1_%j.out
+#SBATCH --requeue
 #SBATCH --time=00:10:00
 
 set -evx

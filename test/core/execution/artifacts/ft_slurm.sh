@@ -11,6 +11,7 @@
 #SBATCH --ntasks-per-node=1
 #SBATCH --open-mode=append
 #SBATCH --output=/root/sample_job/sbatch_account-account.sample_job_%j.out
+#SBATCH --requeue
 #SBATCH --time=00:10:00
 
 set -evx

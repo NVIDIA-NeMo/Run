@@ -30,7 +30,11 @@ from pathlib import Path
 from typing import Any, Optional, TypeAlias
 
 from nemo_run.config import RUNDIR_NAME, RUNDIR_SPECIAL_NAME
-from nemo_run.core.execution.slurm import SlurmExecutor, _as_sbatch_flag
+from nemo_run.core.execution.slurm import (
+    SlurmExecutor,
+    _as_sbatch_flag,
+    _set_default_requeue,
+)
 from nemo_run.core.execution.utils import fill_template
 from nemo_run.core.packaging.git import GitArchivePackager
 from nemo_run.core.tunnel.client import SSHTunnel
@@ -173,6 +177,7 @@ class SlurmRayRequest:
 
         if self.executor.additional_parameters is not None:
             parameters.update(self.executor.additional_parameters)
+        _set_default_requeue(parameters)
 
         sbatch_flags = []
         if self.executor.heterogeneous:
@@ -588,7 +593,7 @@ Useful Commands
             command=command,
             workdir=workdir,
             command_groups=command_groups,
-            launch_cmd=["sbatch", "--requeue", "--parsable", "--dependency=singleton"],
+            launch_cmd=["sbatch", "--parsable", "--dependency=singleton"],
         ).materialize()
 
         if dryrun:
