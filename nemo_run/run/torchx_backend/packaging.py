@@ -225,6 +225,7 @@ def package(
             max_retries=executor.retries,
             max_restarts=launcher.max_restarts,
             dgxc=isinstance(executor, DGXCloudExecutor),
+            lepton=isinstance(executor, LeptonExecutor),
             use_env=use_env,
         )
     else:

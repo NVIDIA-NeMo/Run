@@ -22,6 +22,7 @@ from torchx import specs
 from nemo_run.config import RUNDIR_NAME, Partial, Script
 from nemo_run.core.execution.base import Executor
 from nemo_run.core.execution.launcher import FaultTolerance, Torchrun
+from nemo_run.core.execution.lepton import LeptonExecutor
 from nemo_run.core.execution.local import LocalExecutor
 from nemo_run.core.execution.slurm import SlurmExecutor
 from nemo_run.core.packaging.base import Packager
@@ -297,6 +298,38 @@ def test_package_fault_tolerance(mock_executor):
         "arg1",
         "arg2",
     ]
+
+
+@pytest.mark.parametrize("launcher", [Torchrun(), FaultTolerance()])
+def test_package_lepton_multi_node_uses_lepton_env(launcher):
+    executor = LeptonExecutor(
+        resource_shape="gpu.8xh100-80gb",
+        node_group="my-node-group",
+        container_image="nvcr.io/nvidia/test:latest",
+        nodes=2,
+        gpus_per_node=8,
+        nemo_run_dir="/workspace/nemo_run",
+        mounts=[],
+        launcher=launcher,
+    )
+    executor.job_dir = "/tmp/job"
+    executor.experiment_id = "exp"
+
+    app_def = package(
+        name="test",
+        fn_or_script=Script(path="test.py"),
+        executor=executor,
+    )
+    role = app_def.roles[0]
+
+    # Lepton has no macro values, so the launcher must rely on the
+    # NODE_RANK / MASTER_ADDR / MASTER_PORT env vars Lepton injects.
+    assert executor.macro_values() is None
+    assert "--rdzv-endpoint" not in role.args
+    assert not any("${" in arg for arg in role.args)
+    assert role.args[role.args.index("--node-rank") + 1] == "$NODE_RANK"
+    assert role.args[role.args.index("--master-addr") + 1] == "$MASTER_ADDR"
+    assert role.args[role.args.index("--master-port") + 1] == "$MASTER_PORT"
 
 
 def test_merge_executables():
