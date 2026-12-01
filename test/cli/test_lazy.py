@@ -520,6 +520,33 @@ class TestOmegaConfIntegration:
         expected = [("model", "=", "Partial[MyModel]"), ("model.arg", "=", 1)]
         assert result == expected
 
+    def test_dictconfig_to_dot_list_skips_top_level_target(self):
+        config = OmegaConf.create(
+            {
+                "_partial_": True,
+                "_target_": "my_module.train",
+                "lr": 0.1,
+                "model": {"_target_": "MyModel", "_partial_": True, "arg": 1},
+            }
+        )
+        result = dictconfig_to_dot_list(config)
+        expected = [("lr", "=", 0.1), ("model", "=", "Partial[MyModel]"), ("model.arg", "=", 1)]
+        assert result == expected
+
+    @pytest.mark.parametrize("fmt", ["yaml", "json", "toml"])
+    def test_exported_config_loads_back(self, tmp_path, fmt):
+        cfg = run.Partial(some_function, inner=run.Config(Inner, x=5, y=6))
+        path = tmp_path / f"exported.{fmt}"
+        api._serialize_configuration(cfg, **{f"to_{fmt}": str(path)})
+
+        for task in (
+            LazyEntrypoint(f"{__name__}.some_function", yaml=path),
+            LazyEntrypoint(f"{__name__}.some_function", factory=f"@{path}"),
+        ):
+            resolved = task.resolve()
+            assert resolved.inner.x == 5
+            assert resolved.inner.y == 6
+
     def test_dictconfig_with_target(self):
         config = OmegaConf.create(
             {
