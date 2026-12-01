@@ -16,7 +16,7 @@
 import os
 import pathlib
 from dataclasses import dataclass, field
-from typing import Optional, Type
+from typing import Any, Optional, Type
 
 import jinja2
 
@@ -64,6 +64,9 @@ class Torchrun(Launcher):
     rdzv_backend: str = "c10d"
     rdzv_port: int = 29500
     rdzv_id: Optional[int] = None
+    #: Extra rendezvous options passed to torchrun as ``--rdzv-conf k1=v1,k2=v2``
+    #: (for example ``{"join_timeout": 1800, "read_timeout": 120}``).
+    rdzv_conf: Optional[dict[str, Any]] = None
 
 
 @dataclass(kw_only=True)
@@ -74,6 +77,9 @@ class FaultTolerance(Launcher):
     rdzv_backend: str = "c10d"
     rdzv_port: int = 29500
     rdzv_id: Optional[int] = None
+    #: Extra rendezvous options passed to torchrun as ``--rdzv-conf k1=v1,k2=v2``
+    #: (for example ``{"join_timeout": 1800, "read_timeout": 120}``).
+    rdzv_conf: Optional[dict[str, Any]] = None
     workload_check_interval: Optional[float] = None
     initial_rank_heartbeat_timeout: Optional[float] = None
     rank_heartbeat_timeout: Optional[float] = None
