@@ -125,6 +125,7 @@ class LocalTunnel(Tunnel):
     Local Tunnel for supported executors. Executes all commands locally.
     Currently only supports SlurmExecutor.
     Use if you are launching from login/other node inside the cluster.
+    A separate job directory is staged with rsync on the login node.
     """
 
     host: str = field(default="localhost", init=False)
