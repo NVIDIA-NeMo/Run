@@ -678,6 +678,30 @@ class TestSlurmRayJob:
             mock_cluster.create.assert_called_once()
             assert job.job_id == "12345"
 
+    @pytest.mark.parametrize("use_workdir", [True, False])
+    @patch("nemo_run.run.ray.slurm.rsync")
+    @patch("nemo_run.run.ray.slurm.subprocess.run")
+    @patch("nemo_run.run.ray.slurm.os.makedirs")
+    def test_start_stages_code_under_cluster_dir(
+        self, _makedirs, _run, mock_rsync, basic_executor, use_workdir
+    ):
+        """Code is staged under the mounted cluster directory, not the job-name directory."""
+        packager = Mock()
+        packager.package.return_value = "/tmp/pkg.tar.gz"
+        basic_executor.packager = packager
+        basic_executor.tunnel.session = Mock()
+        basic_executor.tunnel.connect = Mock()
+        job = SlurmRayJob(name="test-job", executor=basic_executor, cluster_name="shared-cluster")
+
+        with patch("nemo_run.run.ray.slurm.SlurmRayCluster") as mock_cluster_class:
+            mock_cluster_class.return_value.create.return_value = None
+            with patch.object(job, "status"):
+                job.start(command="python t.py", workdir="/workspace" if use_workdir else None)
+
+        create_kwargs = mock_cluster_class.return_value.create.call_args.kwargs
+        assert create_kwargs["workdir"] == "/tmp/test_jobs/shared-cluster/code"
+        assert mock_rsync.call_args.args[2] == "/tmp/test_jobs/shared-cluster/code"
+
     def test_start_uses_cluster_name_when_set(self, basic_executor):
         """start() must attach to cluster_name's cluster, not the job's own name."""
         job = SlurmRayJob(name="test-job", executor=basic_executor, cluster_name="shared-cluster")

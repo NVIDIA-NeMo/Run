@@ -1283,7 +1283,8 @@ Useful Commands (to be run on the login node of the Slurm cluster)
         # ------------------------------------------------------------------
         # Ship *workdir* over to the remote side (or package via packager)
         # ------------------------------------------------------------------
-        cluster_dir = os.path.join(self.executor.tunnel.job_dir, self.name)
+        # Staged code must sit under the cluster directory: it is what gets mounted.
+        cluster_dir = self.cluster_dir
         remote_workdir: Optional[str] = None
 
         if workdir:
