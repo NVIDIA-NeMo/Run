@@ -150,7 +150,9 @@ class SlurmRayRequest:
         # add necessary parameters
         job_name = SlurmRayRequest.get_job_name(self.executor, self.name)
         slurm_job_dir = self.cluster_dir
-        job_details = self.executor.job_details
+        # Defaults belong to this request, not to the reusable executor. Mutating
+        # the executor makes later requests inherit this job's name and log path.
+        job_details = copy.deepcopy(self.executor.job_details)
 
         if not job_details.job_name:
             job_details.job_name = job_name
@@ -445,19 +447,23 @@ class SlurmRayCluster:
         logger.debug(f"Getting Ray cluster status for '{name}'")
         executor.tunnel.connect()
 
-        # Try to find the job by name
-        job_name = SlurmRayRequest.get_job_name(executor, name)
-
-        cmd = f"squeue -n {job_name} -h -o %A"
-        result = executor.tunnel.run(cmd)
-
-        job_id = result.stdout.strip()
-        job_id = job_id.split("\n")[-1]
-
-        # If job not found in running jobs, check if it's in cluster_map
+        # A recorded submission ID is authoritative, even after that job has
+        # left squeue. A name match must never redirect cleanup to another job.
+        job_id = self.cluster_map.get(name)
         if not job_id:
-            if name in self.cluster_map:
-                job_id = self.cluster_map[name]
+            job_name = executor.job_details.job_name or SlurmRayRequest.get_job_name(
+                executor, name
+            )
+            cmd = f"squeue -n {shlex.quote(job_name)} -h -o %A"
+            result = executor.tunnel.run(cmd)
+            job_ids = result.stdout.split()
+            if len(job_ids) > 1:
+                raise RuntimeError(
+                    f"Multiple Slurm jobs match Ray cluster '{name}' ({job_name}): "
+                    f"{', '.join(job_ids)}. Cannot determine ownership safely."
+                )
+            if job_ids:
+                job_id = job_ids[0]
             else:
                 job_id = get_last_job_id(os.path.join(executor.tunnel.job_dir, name), executor)
 
@@ -726,7 +732,8 @@ Useful Commands
             poll_interval=poll_interval,
         )
 
-        if name in self.cluster_map:
+        # Retain ownership when cancellation fails so a retry targets this ID.
+        if success and name in self.cluster_map:
             del self.cluster_map[name]
 
         return success
