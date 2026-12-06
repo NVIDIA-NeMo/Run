@@ -25,8 +25,8 @@ from typing import Any, Optional
 import fiddle as fdl
 import fiddle._src.experimental.dataclasses as fdl_dc
 from leptonai.api.v1.types.job import LeptonJobState
-from torchx.schedulers.api import AppDryRunInfo, DescribeAppResponse, ListAppResponse, Scheduler
-from torchx.specs import AppDef, AppState, ReplicaStatus, Role, RoleStatus, runopts
+from torchx.schedulers.api import DescribeAppResponse, ListAppResponse, Scheduler
+from torchx.specs import AppDef, AppDryRunInfo, AppState, ReplicaStatus, Role, RoleStatus, runopts
 
 from nemo_run.config import get_nemorun_home
 from nemo_run.core.execution.base import Executor

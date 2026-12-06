@@ -25,7 +25,6 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
 from torchx.schedulers.api import (
-    AppDryRunInfo,
     DescribeAppResponse,
     Stream,
     filter_regex,
@@ -44,7 +43,7 @@ from torchx.schedulers.local_scheduler import (
     PopenRequest,
     _LocalAppDef,
 )
-from torchx.specs.api import AppDef, AppState, Role, is_terminal, parse_app_handle
+from torchx.specs.api import AppDef, AppDryRunInfo, AppState, Role, is_terminal, parse_app_handle
 
 from nemo_run.config import get_nemorun_home
 from nemo_run.core.execution.base import Executor
