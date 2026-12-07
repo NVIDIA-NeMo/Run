@@ -31,13 +31,12 @@ import fiddle as fdl
 import fiddle._src.experimental.dataclasses as fdl_dc
 import yaml
 from torchx.schedulers.api import (
-    AppDryRunInfo,
     DescribeAppResponse,
     ListAppResponse,
     Scheduler,
     Stream,
 )
-from torchx.specs import AppDef, AppState, ReplicaStatus, Role, RoleStatus, runopts
+from torchx.specs import AppDef, AppDryRunInfo, AppState, ReplicaStatus, Role, RoleStatus, runopts
 
 from nemo_run.config import RUNDIR_NAME, SCRIPTS_DIR, get_nemorun_home
 from nemo_run.core.execution.base import Executor
