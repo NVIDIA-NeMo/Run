@@ -13,6 +13,7 @@
 #SBATCH --open-mode=append
 #SBATCH --output=/some/job/dir/sample_job/sbatch_your_account-account.sample_job-0_%j.out
 #SBATCH --partition=your_partition
+#SBATCH --requeue
 #SBATCH --time=00:30:00
 
 set -evx
