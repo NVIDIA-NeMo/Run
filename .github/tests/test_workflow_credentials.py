@@ -47,6 +47,10 @@ CONTENTS_READ_PUBLISHERS = {
     "release-docs.yml": ["publish-docs"],
     "release-nightly-docs.yml": ["call-release-docs"],
 }
+WRITE_JOBS = {
+    ("nightly.yml", "tag"): {"contents": "write"},
+    ("changelog-build.yml", "changelog"): {"contents": "write", "pull-requests": "write"},
+}
 LABEL_HARNESS = r"""
 const fs = require('fs');
 const calls = [];
@@ -170,6 +174,16 @@ class TestJobsAreReadOnly(unittest.TestCase):
         self.assertEqual(
             set(SECRET_REFERENCE.findall(yaml.safe_dump(publisher))), set(DOCS_SECRETS)
         )
+
+
+class WriteJobsAreScoped(unittest.TestCase):
+    """Jobs that write with the workflow token hold only the scopes their API calls use."""
+
+    def test_write_job_permissions(self) -> None:
+        """The nightly tag job and the changelog job declare exactly their write scopes."""
+        for (name, job_id), expected in WRITE_JOBS.items():
+            with self.subTest(workflow=name, job=job_id):
+                self.assertEqual(load(name)["jobs"][job_id].get("permissions"), expected)
 
 
 @unittest.skipUnless(shutil.which("node"), "node is required to run the github-script body")
