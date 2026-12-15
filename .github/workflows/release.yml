@@ -20,8 +20,8 @@ on:
     branches:
       - "main"
       - "pull-request/**"
-      - "[rv][0-9].[0-9].[0-9]"
-      - "[rv][0-9].[0-9].[0-9]rc[0-9]"
+      - "[rv][0-9]+.[0-9]+.[0-9]+"
+      - "[rv][0-9]+.[0-9]+.[0-9]+rc[0-9]+"
       - "deploy-release/*"
   workflow_dispatch:
     inputs:
