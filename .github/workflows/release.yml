@@ -53,10 +53,7 @@ defaults:
   run:
     shell: bash -x -e -u -o pipefail {0}
 
-permissions:
-  id-token: write
-  contents: write
-  pull-requests: write
+permissions: {}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
@@ -65,6 +62,10 @@ concurrency:
 jobs:
   release:
     if: ${{ !cancelled() }}
+    permissions:
+      id-token: write
+      contents: write
+      pull-requests: write
     uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_release_library.yml@03bd115e6985e28e983e8b44a33fe2f756192af3 # v1.4.3 with the release writer
     with:
       release-ref: ${{ inputs.release-ref || github.sha }}
@@ -79,12 +80,25 @@ jobs:
       publish-docs: ${{ inputs.publish-docs || true }}
       docs-target-path: nemo/run
       restrict-to-admins: true
-    secrets: inherit  # pragma: allowlist secret
+    secrets:
+      TWINE_USERNAME: ${{ secrets.TWINE_USERNAME }}
+      TWINE_PASSWORD: ${{ secrets.TWINE_PASSWORD }}
+      SLACK_WEBHOOK_ADMIN: ${{ secrets.SLACK_WEBHOOK_ADMIN }}
+      OIDC_EXCHANGE_URL: ${{ secrets.OIDC_EXCHANGE_URL }}
+      AWS_ASSUME_ROLE_ARN: ${{ secrets.AWS_ASSUME_ROLE_ARN }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      AKAMAI_HOST: ${{ secrets.AKAMAI_HOST }}
+      AKAMAI_CLIENT_TOKEN: ${{ secrets.AKAMAI_CLIENT_TOKEN }}
+      AKAMAI_CLIENT_SECRET: ${{ secrets.AKAMAI_CLIENT_SECRET }}
+      AKAMAI_ACCESS_TOKEN: ${{ secrets.AKAMAI_ACCESS_TOKEN }}
+      S3_BUCKET_NAME: ${{ secrets.S3_BUCKET_NAME }}
 
   release-summary:
     needs: [release]
     if: ${{ !cancelled() && needs.release.result != 'skipped' }}
     runs-on: ubuntu-latest
+    permissions: {}
     steps:
       - name: Result
         env:
