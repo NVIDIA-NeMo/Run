@@ -20,6 +20,8 @@ jobs:
     uses: ./.github/workflows/test.yml
   tag:
     name: Run Tests and Create Nightly Tag
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     needs: [format, lint, test]
     steps:

@@ -33,9 +33,23 @@ READ_ONLY_JOBS = {
     "test.yml": ["test"],
 }
 TEST_JOB_SECRETS = {("test.yml", "test"): {"CODECOV_TOKEN"}}
+DOCS_SECRETS = (
+    "AWS_ASSUME_ROLE_ARN",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AKAMAI_HOST",
+    "AKAMAI_CLIENT_TOKEN",
+    "AKAMAI_CLIENT_SECRET",
+    "AKAMAI_ACCESS_TOKEN",
+    "S3_BUCKET_NAME",
+)
 CONTENTS_READ_PUBLISHERS = {
     "release-docs.yml": ["publish-docs"],
     "release-nightly-docs.yml": ["call-release-docs"],
+}
+WRITE_JOBS = {
+    ("nightly.yml", "tag"): {"contents": "write"},
+    ("changelog-build.yml", "changelog"): {"contents": "write", "pull-requests": "write"},
 }
 LABEL_HARNESS = r"""
 const fs = require('fs');
@@ -146,6 +160,30 @@ class TestJobsAreReadOnly(unittest.TestCase):
                 with self.subTest(workflow=name, job=job_id):
                     self.assertNotIn("secrets", job)
                     self.assertEqual(found, TEST_JOB_SECRETS.get((name, job_id), set()))
+
+    def test_nightly_docs_passes_docs_secrets_by_name(self) -> None:
+        """The nightly docs call passes only the secrets publish-docs reads, all declared."""
+        job = load("release-nightly-docs.yml")["jobs"]["call-release-docs"]
+        self.assertEqual(
+            job["secrets"], {name: f"${{{{ secrets.{name} }}}}" for name in DOCS_SECRETS}
+        )
+        docs = load("release-docs.yml")
+        declared = docs.get("on", docs.get(True))["workflow_call"]["secrets"]
+        self.assertEqual(declared, {name: {"required": False} for name in DOCS_SECRETS})
+        publisher = docs["jobs"]["publish-docs"]
+        self.assertEqual(
+            set(SECRET_REFERENCE.findall(yaml.safe_dump(publisher))), set(DOCS_SECRETS)
+        )
+
+
+class WriteJobsAreScoped(unittest.TestCase):
+    """Jobs that write with the workflow token hold only the scopes their API calls use."""
+
+    def test_write_job_permissions(self) -> None:
+        """The nightly tag job and the changelog job declare exactly their write scopes."""
+        for (name, job_id), expected in WRITE_JOBS.items():
+            with self.subTest(workflow=name, job=job_id):
+                self.assertEqual(load(name)["jobs"][job_id].get("permissions"), expected)
 
 
 @unittest.skipUnless(shutil.which("node"), "node is required to run the github-script body")
