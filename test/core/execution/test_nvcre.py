@@ -824,6 +824,16 @@ class TestNvcreExecutor:
         # The directory is created in the pod, never on the submit host.
         assert not (tmp_path / "nsys_profile").exists()
 
+    def test_get_launcher_prefix_without_gpu_metrics(self, executor):
+        executor.launcher = Launcher(nsys_profile=True)
+        prefix = executor.get_launcher_prefix()
+        assert not any(arg.startswith("--gpu-metrics-devices") for arg in prefix)
+
+    def test_get_launcher_prefix_with_gpu_metrics(self, executor):
+        executor.launcher = Launcher(nsys_profile=True, nsys_gpu_metrics=True)
+        prefix = executor.get_launcher_prefix()
+        assert prefix.count("--gpu-metrics-devices=all") == 1
+
     @staticmethod
     def _nsys_output(prefix):
         return prefix[prefix.index("-o") + 1]

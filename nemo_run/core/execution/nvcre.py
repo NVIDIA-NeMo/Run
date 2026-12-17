@@ -213,6 +213,9 @@ class NvcreExecutor(Executor):
         node_rank_var = self.macro_values().node_rank_var
         out_idx = prefix.index("-o") + 1
         prefix[out_idx] = f"{prefix[out_idx]}_node${node_rank_var}"
+        # One nsys process wraps every rank on the node, so sample all of its GPUs.
+        if launcher.nsys_gpu_metrics:
+            prefix.append("--gpu-metrics-devices=all")
         return prefix
 
     def nnodes(self) -> int:
