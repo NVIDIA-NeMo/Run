@@ -30,7 +30,6 @@ from pathlib import Path
 from typing import Any, Iterable, Optional, TextIO
 
 from torchx.schedulers.api import (
-    AppDryRunInfo,
     DescribeAppResponse,
     ListAppResponse,
     Stream,
@@ -44,6 +43,7 @@ from torchx.schedulers.slurm_scheduler import (
 )
 from torchx.specs import (
     AppDef,
+    AppDryRunInfo,
     AppState,
     ReplicaStatus,
     Role,
