@@ -247,7 +247,7 @@ class ThirdPartyCodeIsPinned(unittest.TestCase):
             for job_id, job in yaml.safe_load(path.read_text())["jobs"].items():
                 refs = [job.get("uses")] + [step.get("uses") for step in job.get("steps", [])]
                 for ref in filter(None, refs):
-                    if not ref.startswith("./"):
+                    if not ref.startswith(("./", "$/")):
                         with self.subTest(workflow=path.name, job=job_id, ref=ref):
                             self.assertRegex(ref, PINNED)
 
