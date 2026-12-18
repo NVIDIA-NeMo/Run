@@ -9,15 +9,15 @@ jobs:
   format:
     permissions:
       contents: read
-    uses: ./.github/workflows/ruff-format.yml
+    uses: $/.github/workflows/ruff-format.yml
   lint:
     permissions:
       contents: read
-    uses: ./.github/workflows/ruff-lint.yml
+    uses: $/.github/workflows/ruff-lint.yml
   test:
     permissions:
       contents: read
-    uses: ./.github/workflows/test.yml
+    uses: $/.github/workflows/test.yml
   tag:
     name: Run Tests and Create Nightly Tag
     permissions:
@@ -26,6 +26,8 @@ jobs:
     needs: [format, lint, test]
     steps:
         - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+          with:
+            persist-credentials: false
 
         - name: Create nightly tag
           uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
