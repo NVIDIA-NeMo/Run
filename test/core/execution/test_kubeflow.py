@@ -268,6 +268,53 @@ class TestKubeflowExecutor:
         ]
         assert e.code_dir == f"/nemo-workspace/{subpath}"
 
+    def test_get_trainjob_body_code_mount_inherits_read_only_workspace(self, mock_k8s_clients):
+        workspace_mount = {"name": "ws", "mountPath": "/nemo-workspace/", "readOnly": True}
+        e = KubeflowExecutor(
+            image="test:latest",
+            workdir_pvc="my-pvc",
+            workdir_pvc_path="/nemo-workspace",
+            volumes=[{"name": "ws", "persistentVolumeClaim": {"claimName": "my-pvc"}}],
+            volume_mounts=[dict(workspace_mount)],
+        )
+
+        _, mounts = self._pod_volumes(e.get_job_body("code-job", ["echo"]))
+
+        assert mounts == [
+            workspace_mount,
+            {
+                "name": "ws",
+                "mountPath": "/nemo_run",
+                "subPath": f"{getpass.getuser()}/code",
+                "readOnly": True,
+            },
+        ]
+        assert e.volume_mounts == [workspace_mount]
+
+    @pytest.mark.parametrize(
+        "workspace_mount",
+        [
+            {"name": "ws", "mountPath": "/nemo-workspace"},
+            {"name": "ws", "mountPath": "/nemo-workspace", "readOnly": False},
+            {"name": "ws", "mountPath": "/data", "readOnly": True},
+        ],
+    )
+    def test_get_trainjob_body_code_mount_omits_read_only_otherwise(
+        self, mock_k8s_clients, workspace_mount
+    ):
+        e = KubeflowExecutor(
+            image="test:latest",
+            workdir_pvc="my-pvc",
+            workdir_pvc_path="/nemo-workspace",
+            volumes=[{"name": "ws", "persistentVolumeClaim": {"claimName": "my-pvc"}}],
+            volume_mounts=[workspace_mount],
+        )
+
+        _, mounts = self._pod_volumes(e.get_job_body("code-job", ["echo"]))
+
+        assert mounts[0] == workspace_mount
+        assert "readOnly" not in mounts[1]
+
     def test_get_trainjob_body_declares_workdir_pvc_volume_when_missing(self, mock_k8s_clients):
         e = KubeflowExecutor(image="test:latest", workdir_pvc="my-pvc")
 

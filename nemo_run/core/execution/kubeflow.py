@@ -249,6 +249,7 @@ class KubeflowExecutor(Executor):
         mounted at ``/nemo_run`` via ``subPath`` so pod-side ``/nemo_run/...``
         paths resolve, mirroring the Slurm executor's ``job_dir:/nemo_run``
         mount. The kubelet creates the mount point, so non-root images work.
+        The code mount is read-only when the caller's workspace mount is.
         A ``/nemo_run`` mount the caller already declares takes precedence.
         ``self.volumes`` and ``self.volume_mounts`` are never mutated.
         """
@@ -258,7 +259,27 @@ class KubeflowExecutor(Executor):
             return list(self.volumes), list(self.volume_mounts)
         volumes, volume_name = with_pvc_volume(self.volumes, self.workdir_pvc)
         code_mount = {"name": volume_name, "mountPath": rundir, "subPath": self._code_subpath}
+        if self._workspace_mount_is_read_only(volume_name):
+            code_mount["readOnly"] = True
         return volumes, [*self.volume_mounts, code_mount]
+
+    def _workspace_mount_is_read_only(self, volume_name: str) -> bool:
+        """Whether the caller mounts *volume_name* read-only at ``workdir_pvc_path``.
+
+        Args:
+            volume_name: Name of the pod volume that declares ``workdir_pvc``.
+
+        Returns:
+            True only for a caller mount of *volume_name* at ``workdir_pvc_path``
+            (trailing slash ignored) with ``readOnly: true``.
+        """
+        workspace_path = self.workdir_pvc_path.rstrip("/")
+        return any(
+            vm.get("name") == volume_name
+            and (vm.get("mountPath") or "").rstrip("/") == workspace_path
+            and vm.get("readOnly") is True
+            for vm in self.volume_mounts
+        )
 
     def get_job_body(self, name: str, command: list[str]) -> dict:
         """Build and return the TrainJob CRD manifest dict."""
