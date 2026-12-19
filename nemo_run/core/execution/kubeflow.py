@@ -37,7 +37,9 @@ try:
 except ImportError:
     _KUBERNETES_AVAILABLE = False
 
+from nemo_run.config import RUNDIR_NAME
 from nemo_run.core.execution.base import Executor, ExecutorMacros
+from nemo_run.core.execution.utils import with_pvc_volume
 from nemo_run.core.packaging.base import Packager
 
 logger = logging.getLogger(__name__)
@@ -182,21 +184,30 @@ class KubeflowExecutor(Executor):
         return self.num_nodes
 
     @property
-    def code_dir(self) -> str:
-        """Subdirectory on the PVC where user code (launch.sh, scripts) is synced.
+    def _code_subpath(self) -> str:
+        """Path of the job's code directory relative to the workdir PVC root.
 
-        Scoped to ``<workdir_pvc_path>/<username>/<experiment_id>/<job_name>/code``
-        so that neither multiple users *nor* multiple concurrent jobs from the
-        same user clobber each other's launcher code on a shared PVC — each
-        ``package()`` rsyncs its ``job_dir`` here, so an unscoped path lets a
-        second job overwrite the first job's code mid-run. Falls back to a bare
-        ``<username>/code`` only before the executor is assigned to a task.
+        Scoped to ``<username>/<experiment_id>/<job_name>/code`` so that neither
+        multiple users *nor* multiple concurrent jobs from the same user clobber
+        each other's launcher code on a shared PVC — each ``package()`` rsyncs
+        its ``job_dir`` here, so an unscoped path lets a second job overwrite the
+        first job's code mid-run. Falls back to a bare ``<username>/code`` only
+        before the executor is assigned to a task.
         """
         parts = [
             p for p in (getattr(self, "experiment_id", None), getattr(self, "job_name", None)) if p
         ]
         scope = "/".join([getpass.getuser(), *parts])
-        return f"{self.workdir_pvc_path.rstrip('/')}/{scope}/code"
+        return f"{scope}/code"
+
+    @property
+    def code_dir(self) -> str:
+        """Subdirectory on the PVC where user code (launch.sh, scripts) is synced.
+
+        ``<workdir_pvc_path>/<username>/<experiment_id>/<job_name>/code``; see
+        ``_code_subpath`` for the scoping.
+        """
+        return f"{self.workdir_pvc_path.rstrip('/')}/{self._code_subpath}"
 
     def nproc_per_node(self) -> int:
         """Return processes per node: nprocs_per_node → gpus_per_node → 1."""
@@ -231,6 +242,24 @@ class KubeflowExecutor(Executor):
             resources["requests"] = requests
         return resources
 
+    def _trainer_volumes(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Return the trainer pod's volumes and the ``node`` container's volumeMounts.
+
+        When ``workdir_pvc`` is set, the job's code directory on the PVC is
+        mounted at ``/nemo_run`` via ``subPath`` so pod-side ``/nemo_run/...``
+        paths resolve, mirroring the Slurm executor's ``job_dir:/nemo_run``
+        mount. The kubelet creates the mount point, so non-root images work.
+        A ``/nemo_run`` mount the caller already declares takes precedence.
+        ``self.volumes`` and ``self.volume_mounts`` are never mutated.
+        """
+        rundir = f"/{RUNDIR_NAME}"
+        mount_paths = {(vm.get("mountPath") or "").rstrip("/") for vm in self.volume_mounts}
+        if not self.workdir_pvc or rundir in mount_paths:
+            return list(self.volumes), list(self.volume_mounts)
+        volumes, volume_name = with_pvc_volume(self.volumes, self.workdir_pvc)
+        code_mount = {"name": volume_name, "mountPath": rundir, "subPath": self._code_subpath}
+        return volumes, [*self.volume_mounts, code_mount]
+
     def get_job_body(self, name: str, command: list[str]) -> dict:
         """Build and return the TrainJob CRD manifest dict."""
         resources = self._build_resources()
@@ -250,21 +279,22 @@ class KubeflowExecutor(Executor):
         # TrainJob uses podTemplateOverrides for pod-level config (volumes, tolerations,
         # affinity, imagePullSecrets, etc.) rather than embedding them in the pod spec.
         # All native fields are merged into a single override entry targeting "node".
+        volumes, volume_mounts = self._trainer_volumes()
         pod_spec_override: dict[str, Any] = {}
-        if self.volumes:
-            pod_spec_override["volumes"] = self.volumes
+        if volumes:
+            pod_spec_override["volumes"] = volumes
         if self.image_pull_secrets:
             pod_spec_override["imagePullSecrets"] = [{"name": s} for s in self.image_pull_secrets]
         if self.tolerations:
             pod_spec_override["tolerations"] = self.tolerations
         if self.affinity:
             pod_spec_override["affinity"] = self.affinity
-        if self.volume_mounts:
+        if volume_mounts:
             # Container name must match the CRT's container name ("node") so the
             # volumeMounts are merged into the existing container rather than
             # creating a new image-less container.
             pod_spec_override.setdefault("containers", []).append(
-                {"name": "node", "volumeMounts": self.volume_mounts}
+                {"name": "node", "volumeMounts": volume_mounts}
             )
         pod_spec_override.update(self.pod_spec_overrides)
 
@@ -929,7 +959,6 @@ class KubeflowExecutor(Executor):
             training_command=" ".join(cmd),
             env_vars=env_var_lines,
             max_retries=max_retries,
-            code_dir=self.code_dir,
         )
         os.makedirs(self.job_dir, exist_ok=True)
         launch_script_path = os.path.join(self.job_dir, "launch.sh")
