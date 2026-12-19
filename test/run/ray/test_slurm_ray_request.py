@@ -30,6 +30,29 @@ ARTIFACTS_DIR = os.path.join(
 class TestSlurmRayRequest:
     """Test SlurmRayRequest using artifact-based comparisons similar to test_slurm_templates.py"""
 
+    def test_shared_executor_keeps_request_metadata_separate(self):
+        executor = SlurmExecutor(account="audit", partition="gpu")
+
+        def render(name):
+            return SlurmRayRequest(
+                name=name,
+                cluster_dir=f"/tmp/test_jobs/{name}",
+                template_name="ray.sub.j2",
+                executor=executor,
+                launch_cmd=["sbatch", "--parsable"],
+            ).materialize()
+
+        first = render("cluster-a")
+        second = render("job-b")
+        assert "#SBATCH --job-name=audit-audit.cluster-a" in first
+        assert "#SBATCH --job-name=audit-audit.job-b" in second
+        assert "/tmp/test_jobs/cluster-a/logs" in first
+        assert "/tmp/test_jobs/job-b/logs" in second
+        assert "/tmp/test_jobs/cluster-a/logs" not in second
+        assert executor.job_details.job_name is None
+        assert executor.job_details.folder is None
+        assert render("cluster-a") == first
+
     @pytest.fixture
     def basic_ray_request_with_artifact(self) -> tuple[SlurmRayRequest, str]:
         """Create a basic Ray cluster request matching expected_ray_cluster.sub artifact."""
