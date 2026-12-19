@@ -57,7 +57,7 @@ class TestSlurmRayRequest:
             executor=executor,
             command="python train.py",
             workdir="/workspace",
-            launch_cmd=["sbatch", "--requeue", "--parsable", "--dependency=singleton"],
+            launch_cmd=["sbatch", "--parsable", "--dependency=singleton"],
         )
 
         return request, os.path.join(ARTIFACTS_DIR, "expected_ray_cluster.sub")
@@ -97,7 +97,7 @@ class TestSlurmRayRequest:
             pre_ray_start_commands=["export NCCL_DEBUG=INFO", "export NCCL_IB_DISABLE=1"],
             command="ray job submit --address ray://localhost:10001 --job-id training-job -- python -m training.main",
             workdir="/workspace/training",
-            launch_cmd=["sbatch", "--requeue", "--parsable", "--dependency=singleton"],
+            launch_cmd=["sbatch", "--parsable", "--dependency=singleton"],
         )
 
         return request, os.path.join(ARTIFACTS_DIR, "expected_ray_cluster_ssh.sub")
@@ -950,7 +950,7 @@ class TestSlurmRayRequest:
             executor=executor,
             command="python train.py",
             workdir="/workspace",
-            launch_cmd=["sbatch", "--requeue", "--parsable", "--dependency=singleton"],
+            launch_cmd=["sbatch", "--parsable", "--dependency=singleton"],
         )
 
         return request, os.path.join(ARTIFACTS_DIR, "expected_ray_cluster_enroot.sub")
