@@ -14,9 +14,45 @@
 # limitations under the License.
 
 import os
-from typing import Optional
+from typing import Any, Optional
 
 import jinja2
+
+_WORKDIR_VOLUME_NAME = "nemo-run-workdir"
+
+
+def with_pvc_volume(
+    volumes: list[dict[str, Any]], claim_name: str
+) -> tuple[list[dict[str, Any]], str]:
+    """Return pod volumes that declare *claim_name*, and the declaring volume's name.
+
+    A volume that already declares the claim is reused by name. Otherwise a new
+    volume named ``nemo-run-workdir`` (suffixed ``-<n>`` when that name is taken)
+    is appended. *volumes* itself is never mutated.
+
+    Args:
+        volumes: The pod's existing volume declarations.
+        claim_name: The PersistentVolumeClaim the pod must declare.
+
+    Returns:
+        The volume list declaring *claim_name* and the name of that volume.
+    """
+    existing_name = next(
+        (
+            v["name"]
+            for v in volumes
+            if v.get("name") and v.get("persistentVolumeClaim", {}).get("claimName") == claim_name
+        ),
+        None,
+    )
+    if existing_name is not None:
+        return list(volumes), existing_name
+    taken = {v.get("name") for v in volumes}
+    name, n = _WORKDIR_VOLUME_NAME, 0
+    while name in taken:
+        n += 1
+        name = f"{_WORKDIR_VOLUME_NAME}-{n}"
+    return [*volumes, {"name": name, "persistentVolumeClaim": {"claimName": claim_name}}], name
 
 
 def fill_template(template_name: str, variables: dict, template_dir: Optional[str] = None) -> str:
