@@ -496,9 +496,8 @@ class TestSlurmRayCluster:
         # Pre-populate cluster_map
         cluster.cluster_map["test-cluster"] = "99999"
 
-        # Mock squeue to return empty (job not found by name)
+        # A known ID is queried directly, without rediscovering by name.
         mock_tunnel.run.side_effect = [
-            Mock(stdout="", return_code=0),  # squeue -n job_name (empty)
             Mock(stdout="COMPLETED", return_code=0),  # squeue -j job_id from cluster_map
         ]
 
@@ -506,6 +505,43 @@ class TestSlurmRayCluster:
 
         assert status["job_id"] == "99999"
         assert status["state"] == "COMPLETED"
+        mock_tunnel.run.assert_called_once_with("squeue -j 99999 -h -o %T", warn=True)
+
+    @pytest.mark.parametrize("other_ids", ["101\n202\n", "202\n101\n"])
+    def test_delete_keeps_submission_ownership(self, cluster, mock_tunnel, other_ids):
+        cluster.cluster_map[cluster.name] = "101"
+
+        def respond(cmd, **kwargs):
+            if cmd.startswith("squeue -n "):
+                return Mock(stdout=other_ids, return_code=0)
+            if cmd == "squeue -j 101 -h -o %T":
+                return Mock(stdout="RUNNING", return_code=0)
+            if cmd.startswith("test -f "):
+                return Mock(stdout="", return_code=1)
+            if cmd == "scancel 101":
+                return Mock(stdout="", return_code=0)
+            pytest.fail(f"Unexpected command: {cmd}")
+
+        mock_tunnel.run.side_effect = respond
+        assert cluster.delete() is True
+        mock_tunnel.run.assert_any_call("scancel 101")
+        assert not any(c.args[0].startswith("squeue -n ") for c in mock_tunnel.run.call_args_list)
+
+    def test_status_rejects_ambiguous_name_without_owned_id(self, cluster, mock_tunnel):
+        mock_tunnel.run.return_value = Mock(stdout="101\n202\n", return_code=0)
+        with pytest.raises(RuntimeError, match="Cannot determine ownership safely"):
+            cluster.delete()
+        assert cluster.cluster_map == {}
+        assert not any(c.args[0].startswith("scancel ") for c in mock_tunnel.run.call_args_list)
+
+    def test_delete_preserves_owned_id_on_cancel_failure(self, cluster):
+        cluster.cluster_map[cluster.name] = "101"
+        with (
+            patch.object(cluster, "status", return_value={"job_id": "101", "state": "RUNNING"}),
+            patch("nemo_run.run.ray.slurm.cancel_slurm_job", return_value=False),
+        ):
+            assert cluster.delete() is False
+        assert cluster.cluster_map[cluster.name] == "101"
 
 
 class TestSlurmRayJob:
