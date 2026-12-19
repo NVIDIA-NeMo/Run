@@ -15,12 +15,14 @@
 
 import contextvars
 import copy
+import glob
 import importlib.util
 import inspect
 import json
 import os
 import pprint
 import shutil
+import subprocess
 import sys
 import time
 import traceback
@@ -61,7 +63,7 @@ from nemo_run.core.execution.skypilot_jobs import SkypilotJobsExecutor
 from nemo_run.core.execution.slurm import SlurmExecutor
 from nemo_run.core.frontend.console.api import CONSOLE, configure_logging, deconfigure_logging
 from nemo_run.core.serialization.zlib_json import ZlibJSONSerializer
-from nemo_run.core.tunnel.client import SSHTunnel, Tunnel
+from nemo_run.core.tunnel.client import LocalTunnel, SSHTunnel, Tunnel
 from nemo_run.core.tunnel.rsync import rsync
 from nemo_run.run.job import Job, JobGroup
 from nemo_run.run.plugin import ExperimentPlugin
@@ -739,6 +741,19 @@ For more information about `run.Config` and `run.Partial`, please refer to https
                 tunnel.connect()
                 assert tunnel.session, f"SSH tunnel {tunnel.key} failed to connect."
                 rsync(tunnel.session, self._exp_dir, os.path.dirname(tunnel.job_dir))
+            elif isinstance(tunnel, LocalTunnel):
+                source = Path(self._exp_dir).resolve()
+                target = Path(tunnel.job_dir).resolve()
+                target.mkdir(parents=True, exist_ok=True)
+                if not source.samefile(target):
+                    options = ["-a", "--checksum"]
+                    if source in target.parents:
+                        # Avoid copying the staging directory into itself on retries.
+                        options += [
+                            "--exclude",
+                            "/" + glob.escape(str(target.relative_to(source))) + "/",
+                        ]
+                    subprocess.run(["rsync", *options, f"{source}/", str(target)], check=True)
 
             symlink_cmds = []
             for packaging_job in tunnel.packaging_jobs.values():

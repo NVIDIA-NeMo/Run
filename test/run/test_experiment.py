@@ -33,6 +33,7 @@ from nemo_run.core.execution.local import LocalExecutor
 from nemo_run.run.experiment import Experiment
 from nemo_run.run.job import Job, JobGroup
 from nemo_run.run.plugin import ExperimentPlugin
+from test.conftest import MockContext
 from test.dummy_factory import DummyModel, DummyTrainer, dummy_train
 
 
@@ -256,6 +257,32 @@ def test_add_job_group_with_plugin(temp_dir):
             # Verify the plugin's setup method was called
             # Note: The assign method is not called for job groups, only for single jobs
             plugin.setup.assert_called()
+
+
+@pytest.mark.skipif(shutil.which("rsync") is None, reason="local Slurm staging requires rsync")
+@pytest.mark.parametrize("nested", [False, True])
+@patch("nemo_run.core.execution.slurm.Context", MockContext)
+def test_run_stages_local_slurm_job_dir(temp_dir, nested):
+    source = Path(temp_dir) / "experiments" / "stage" / "stage_1"
+    shared = (source if nested else Path(temp_dir)) / "shared"
+    executor = run.SlurmExecutor(
+        account="test", packager=run.Packager(), tunnel=run.LocalTunnel(job_dir=str(shared))
+    )
+    with Experiment("stage", id="stage_1", skip_status_at_exit=True) as exp:
+        exp.add(run.Script(inline="echo hello"), executor=executor, name="task")
+        target = shared / "stage" / "stage_1"
+        previous_stdout = target / "task" / "sbatch_task_123.out"
+        if not nested:
+            previous_stdout.parent.mkdir(parents=True)
+            previous_stdout.write_text("keep")
+        with patch.object(exp, "_run_dag"):
+            exp.run()
+
+        for path in ("task_sbatch.sh", "task/scripts/task.sh", "task/configs/task_config.yaml"):
+            assert (target / path).read_bytes() == (source / path).read_bytes()
+        if not nested:
+            assert previous_stdout.read_text() == "keep"
+        assert not (target / "shared/stage/stage_1").exists()
 
 
 @patch("nemo_run.run.experiment.get_runner")
