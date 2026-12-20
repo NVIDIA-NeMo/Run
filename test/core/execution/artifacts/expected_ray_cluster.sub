@@ -12,6 +12,7 @@
 #SBATCH --open-mode=append
 #SBATCH --output=/tmp/test_jobs/test-ray-cluster/logs/sbatch_test_account-account.test-ray-cluster_%j.out
 #SBATCH --partition=gpu
+#SBATCH --requeue
 #SBATCH --time=01:00:00
 
 set -eoux pipefail

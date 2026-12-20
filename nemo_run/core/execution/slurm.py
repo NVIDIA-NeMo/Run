@@ -793,6 +793,18 @@ class SlurmExecutor(Executor):
             return False
 
 
+def _set_default_requeue(parameters: dict[str, Any]) -> None:
+    """Request requeue in the sbatch script unless the user already chose a requeue option.
+
+    The option is written as an ``#SBATCH`` line instead of an sbatch command line flag, so
+    ``no_requeue`` (or ``requeue``) from ``additional_parameters`` and ``SBATCH_NO_REQUEUE`` /
+    ``SBATCH_REQUEUE`` in the submitting environment can still override it.
+    """
+    keys = {key.replace("-", "_") for key in parameters}
+    if "requeue" not in keys and "no_requeue" not in keys:
+        parameters["requeue"] = True
+
+
 def _as_sbatch_flag(key: str, value: Any) -> str:
     """Convert key value pairs to `#SBATCH --{key}={value}` flags"""
     key = key.replace("_", "-")
@@ -894,6 +906,7 @@ class SlurmBatchRequest:
 
         if self.executor.additional_parameters is not None:
             parameters.update(self.executor.additional_parameters)
+        _set_default_requeue(parameters)
 
         # now create
         sbatch_cmd = " ".join([shlex.quote(arg) for arg in self.launch_cmd])

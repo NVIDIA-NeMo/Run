@@ -134,7 +134,7 @@ def test_submit_dryrun(mock_fill_template, slurm_scheduler, mock_app_def, slurm_
 
 def test_schedule(slurm_scheduler, slurm_executor):
     mock_request = mock.MagicMock()
-    mock_request.cmd = ["sbatch", "--requeue", "--parsable"]
+    mock_request.cmd = ["sbatch", "--parsable"]
 
     dryrun_info = mock.MagicMock()
     dryrun_info.request = mock_request
@@ -463,7 +463,7 @@ def test_describe_resets_sacct_failure_counter_on_success(slurm_scheduler, mocke
 
 def test_schedule_with_dependencies(slurm_scheduler, slurm_executor):
     mock_request = mock.MagicMock()
-    mock_request.cmd = ["sbatch", "--requeue", "--parsable"]
+    mock_request.cmd = ["sbatch", "--parsable"]
 
     dryrun_info = mock.MagicMock()
     dryrun_info.request = mock_request
@@ -489,6 +489,27 @@ def test_schedule_with_dependencies(slurm_scheduler, slurm_executor):
         assert result == "12345"
         # Verify the run was called with the expected arguments
         mock_tunnel.run.assert_called_once()
+        submitted = mock_tunnel.run.call_args[0][0]
+        assert submitted.startswith("sbatch --parsable --dependency=")
+        # requeue lives in the sbatch script so no_requeue / SBATCH_NO_REQUEUE can override it
+        assert "--requeue" not in submitted
+
+
+def test_submit_dryrun_does_not_force_requeue_on_command_line(
+    slurm_scheduler, mock_app_def, slurm_executor
+):
+    slurm_executor.additional_parameters = {"no_requeue": True}
+    with (
+        mock.patch.object(SlurmTunnelScheduler, "_initialize_tunnel"),
+        mock.patch.object(SlurmExecutor, "package"),
+    ):
+        slurm_scheduler.tunnel = mock.MagicMock()
+        dryrun_info = slurm_scheduler._submit_dryrun(mock_app_def, slurm_executor)
+
+    assert dryrun_info.request.launch_cmd == ["sbatch", "--parsable"]
+    script = dryrun_info.request.materialize()
+    assert "#SBATCH --no-requeue" in script
+    assert "#SBATCH --requeue" not in script
 
 
 def test_ray_template_executor(slurm_scheduler, slurm_executor, temp_dir):
