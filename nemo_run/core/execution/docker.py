@@ -344,10 +344,25 @@ class DockerJobRequest:
     def __repr__(self) -> str:
         return str(self)
 
-    def run(self, client: "DockerClient") -> list["Container"]:
+    def run(self, client: "DockerClient", *, persist: bool = False) -> list["Container"]:
+        """Start the job and optionally save it before handing it to the scheduler."""
         container_details = []
-        for container in self.containers:
-            container_details.append(container.run(client=client, id=self.id))
+        try:
+            for container in self.containers:
+                container_details.append(container.run(client=client, id=self.id))
+            if persist:
+                self.save()
+        except BaseException:
+            # The scheduler cannot cancel an unregistered job. Only remove containers
+            # returned by this attempt, even if a later launch hit a name conflict.
+            for started in reversed(container_details):
+                try:
+                    started.remove(force=True)
+                except Exception as e:
+                    logger.warning(
+                        "Failed to remove container %s for %s: %s", started.id, self.id, e
+                    )
+            raise
 
         return container_details
 

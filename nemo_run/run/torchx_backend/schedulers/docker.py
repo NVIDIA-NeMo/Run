@@ -128,8 +128,7 @@ class PersistentDockerScheduler(SchedulerMixin, DockerScheduler):  # type: ignor
                     )
             container.executor.volumes.append(f"{req.executor.job_dir}:/{RUNDIR_NAME}")
 
-        req.run(client=client)
-        req.save()
+        req.run(client=client, persist=True)
         self._scheduled_reqs.append(req)
         return req.id
 

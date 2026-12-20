@@ -130,6 +130,36 @@ def test_schedule(docker_scheduler, mock_app_def, docker_executor):
         mock_run.assert_called_once()
 
 
+@pytest.mark.parametrize("failure", ["launch", "save"])
+def test_schedule_rolls_back_started_containers(docker_scheduler, docker_executor, failure):
+    docker_scheduler._DockerWorkspaceMixin__docker_client = mock.Mock()
+    containers = [
+        DockerContainer(name=name, command=["train"], executor=docker_executor, extra_env={})
+        for name in ("leader", "worker", "last")
+    ]
+    req = DockerJobRequest(id="train", executor=docker_executor, containers=containers)
+    started = [mock.Mock(), mock.Mock()]
+    # An auto-removed worker must not prevent rollback of the leader.
+    started[1].remove.side_effect = RuntimeError("already gone")
+    error = OSError(failure)
+    if failure == "save":
+        started.append(mock.Mock())
+
+    with (
+        mock.patch.object(DockerExecutor, "package"),
+        mock.patch.object(DockerContainer, "run", side_effect=[*started, error]),
+        mock.patch.object(req, "save", side_effect=error) as save,
+        pytest.raises(OSError) as exc,
+    ):
+        docker_scheduler.schedule(AppDryRunInfo(req, repr))
+
+    assert exc.value is error
+    assert save.call_count == (1 if failure == "save" else 0)
+    for container in started:
+        container.remove.assert_called_once_with(force=True)
+    assert not docker_scheduler._scheduled_reqs
+
+
 def test_describe(docker_scheduler, docker_executor):
     with (
         mock.patch.object(DockerJobRequest, "load") as mock_load,
