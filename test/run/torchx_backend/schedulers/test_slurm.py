@@ -232,6 +232,7 @@ def test_describe(slurm_scheduler):
         ("FAILED", "RUNNING", AppState.RUNNING, "RUNNING"),
         ("OUT_OF_MEMORY", "COMPLETED", AppState.FAILED, "OUT_OF_MEMORY"),
         ("FAILED", "CANCELLED", AppState.FAILED, "FAILED"),
+        ("OUT_OF_MEMORY", "TIMEOUT", AppState.FAILED, "OUT_OF_MEMORY"),
         ("CANCELLED by 1000", "COMPLETED", AppState.CANCELLED, "CANCELLED by 1000"),
         ("COMPLETED", "COMPLETED", AppState.SUCCEEDED, "COMPLETED"),
     ],
@@ -254,6 +255,31 @@ def test_describe_heterogeneous_job(slurm_scheduler, mocker, first, second, expe
         assert {role.role: role.replicas[0].state for role in result.roles_statuses} == {
             "trainer": SLURM_STATES[first.split()[0]],
             "server": SLURM_STATES[second.split()[0]],
+        }
+
+
+def test_describe_replica_ids_follow_component_order(slurm_scheduler, mocker):
+    tunnel = LocalTunnel(job_dir="/path/to/tunnel")
+    run = mocker.patch.object(LocalTunnel, "run")
+    mocker.patch(
+        "nemo_run.run.torchx_backend.schedulers.slurm._get_job_dirs",
+        return_value={"12345": ("/path/to/job", tunnel, "log*")},
+    )
+    rows = [
+        "12345+2|RUNNING|run.worker",
+        "12345+2.batch|FAILED|batch",
+        "12345+0|COMPLETED|run.server",
+        "12345+1|PENDING|run.worker",
+    ]
+    for components in (rows, rows[::-1]):
+        run.return_value.stdout = "\n".join(["JobID|State|JobName", *components])
+        result = slurm_scheduler.describe("12345")
+        assert {
+            role.role: [(replica.id, replica.state) for replica in role.replicas]
+            for role in result.roles_statuses
+        } == {
+            "server": [(0, AppState.SUCCEEDED)],
+            "worker": [(0, AppState.PENDING), (1, AppState.RUNNING)],
         }
 
 

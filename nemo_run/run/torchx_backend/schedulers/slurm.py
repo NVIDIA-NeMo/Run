@@ -333,17 +333,20 @@ class SlurmTunnelScheduler(SchedulerMixin, SlurmScheduler):  # type: ignore
 
         reader = csv.DictReader(output, delimiter="|")
 
+        # Ignore child steps (e.g. 123+0.batch) and order allocations by
+        # component offset so row order cannot change replica IDs or break ties.
+        allocations = {}
+        for row in reader:
+            job_id, sep, offset = row["JobID"].partition("+")
+            if job_id != app_id or (sep and not offset.isdecimal()):
+                continue
+            allocations[int(offset) if sep else 0] = row
+
         roles = {}
         roles_statuses = {}
-        component_states: dict[str, tuple[AppState, str]] = {}
-        for i, row in enumerate(reader):
-            job_id, *parts = row["JobID"].split("+")
-            if job_id != app_id:
-                continue
-            if len(parts) > 0 and "." in parts[0]:
-                # we only care about the worker not the child jobs
-                continue
-
+        component_states = []
+        for index in sorted(allocations):
+            row = allocations[index]
             state = row["State"]
             state_enum = None
             for slurm_state, app_state_enum in SLURM_STATES.items():
@@ -352,7 +355,7 @@ class SlurmTunnelScheduler(SchedulerMixin, SlurmScheduler):  # type: ignore
                     break
 
             assert state_enum, f"failed to translate slurm state {state} to torchx state"
-            component_states[row["JobID"]] = (state_enum, state)
+            component_states.append((state_enum, state))
 
             _, _, role = row["JobName"].rpartition(".")
             if not role:
@@ -362,10 +365,11 @@ class SlurmTunnelScheduler(SchedulerMixin, SlurmScheduler):  # type: ignore
             if role not in roles:
                 roles[role] = Role(name=role, num_replicas=0, image="")
                 roles_statuses[role] = RoleStatus(role, [])
-            roles[role].num_replicas += 1
-            roles_statuses[role].replicas.append(
-                ReplicaStatus(id=i, role=role, state=state_enum, hostname=""),
+            replicas = roles_statuses[role].replicas
+            replicas.append(
+                ReplicaStatus(id=len(replicas), role=role, state=state_enum, hostname="")
             )
+            roles[role].num_replicas = len(replicas)
 
         # sacct reports one row per heterogeneous component. Keep TorchX polling
         # while any component is active, then prefer failure over cancellation.
@@ -377,7 +381,7 @@ class SlurmTunnelScheduler(SchedulerMixin, SlurmScheduler):  # type: ignore
             AppState.SUCCEEDED,
         )
         app_state, msg = min(
-            component_states.values(),
+            component_states,
             key=lambda item: precedence.index(item[0]),
             default=(AppState.UNKNOWN, ""),
         )
