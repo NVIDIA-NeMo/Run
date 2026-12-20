@@ -23,6 +23,7 @@ from unittest import mock
 
 import pytest
 from torchx.schedulers.api import AppDryRunInfo
+from torchx.schedulers.slurm_scheduler import SLURM_STATES
 from torchx.specs import AppDef, AppState, Role
 
 from nemo_run.core.execution.slurm import SlurmBatchRequest, SlurmExecutor
@@ -221,6 +222,39 @@ def test_describe(slurm_scheduler):
         assert result.state == AppState.SUCCEEDED
         assert len(result.roles) == 1
         assert result.roles[0].name == "test_role"
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "expected", "message"),
+    [
+        ("RUNNING", "COMPLETED", AppState.RUNNING, "RUNNING"),
+        ("PENDING", "COMPLETED", AppState.PENDING, "PENDING"),
+        ("FAILED", "RUNNING", AppState.RUNNING, "RUNNING"),
+        ("OUT_OF_MEMORY", "COMPLETED", AppState.FAILED, "OUT_OF_MEMORY"),
+        ("FAILED", "CANCELLED", AppState.FAILED, "FAILED"),
+        ("CANCELLED by 1000", "COMPLETED", AppState.CANCELLED, "CANCELLED by 1000"),
+        ("COMPLETED", "COMPLETED", AppState.SUCCEEDED, "COMPLETED"),
+    ],
+)
+def test_describe_heterogeneous_job(slurm_scheduler, mocker, first, second, expected, message):
+    tunnel = LocalTunnel(job_dir="/path/to/tunnel")
+    run = mocker.patch.object(LocalTunnel, "run")
+    mocker.patch(
+        "nemo_run.run.torchx_backend.schedulers.slurm._get_job_dirs",
+        return_value={"12345": ("/path/to/job", tunnel, "log*")},
+    )
+    rows = [f"12345+0|{first}|run.trainer", f"12345+1|{second}|run.server"]
+    for components in (rows, rows[::-1]):
+        run.return_value.stdout = "\n".join(
+            ["JobID|State|JobName", *components, "12345+0.batch|FAILED|batch", "999|FAILED|other"]
+        )
+        result = slurm_scheduler.describe("12345")
+        assert result.state == expected
+        assert result.msg == message
+        assert {role.role: role.replicas[0].state for role in result.roles_statuses} == {
+            "trainer": SLURM_STATES[first.split()[0]],
+            "server": SLURM_STATES[second.split()[0]],
+        }
 
 
 def test_list(slurm_scheduler):

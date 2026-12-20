@@ -335,8 +335,7 @@ class SlurmTunnelScheduler(SchedulerMixin, SlurmScheduler):  # type: ignore
 
         roles = {}
         roles_statuses = {}
-        msg = ""
-        app_state = AppState.UNKNOWN
+        component_states: dict[str, tuple[AppState, str]] = {}
         for i, row in enumerate(reader):
             job_id, *parts = row["JobID"].split("+")
             if job_id != app_id:
@@ -346,7 +345,6 @@ class SlurmTunnelScheduler(SchedulerMixin, SlurmScheduler):  # type: ignore
                 continue
 
             state = row["State"]
-            msg = state
             state_enum = None
             for slurm_state, app_state_enum in SLURM_STATES.items():
                 if state.startswith(slurm_state):
@@ -354,7 +352,7 @@ class SlurmTunnelScheduler(SchedulerMixin, SlurmScheduler):  # type: ignore
                     break
 
             assert state_enum, f"failed to translate slurm state {state} to torchx state"
-            app_state = state_enum
+            component_states[row["JobID"]] = (state_enum, state)
 
             _, _, role = row["JobName"].rpartition(".")
             if not role:
@@ -366,9 +364,23 @@ class SlurmTunnelScheduler(SchedulerMixin, SlurmScheduler):  # type: ignore
                 roles_statuses[role] = RoleStatus(role, [])
             roles[role].num_replicas += 1
             roles_statuses[role].replicas.append(
-                ReplicaStatus(id=i, role=role, state=app_state, hostname=""),
+                ReplicaStatus(id=i, role=role, state=state_enum, hostname=""),
             )
 
+        # sacct reports one row per heterogeneous component. Keep TorchX polling
+        # while any component is active, then prefer failure over cancellation.
+        precedence = (
+            AppState.RUNNING,
+            AppState.PENDING,
+            AppState.FAILED,
+            AppState.CANCELLED,
+            AppState.SUCCEEDED,
+        )
+        app_state, msg = min(
+            component_states.values(),
+            key=lambda item: precedence.index(item[0]),
+            default=(AppState.UNKNOWN, ""),
+        )
         return DescribeAppResponse(
             app_id=app_id,
             roles=list(roles.values()),
