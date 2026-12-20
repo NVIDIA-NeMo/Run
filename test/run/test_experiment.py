@@ -659,6 +659,43 @@ def test_dependencies_between_jobs(temp_dir):
         assert exp.jobs[1].dependencies == ["job1"]
 
 
+def test_status_does_not_leave_experiment_active(temp_dir):
+    exp = Experiment("standalone")
+    exp.status(return_dict=True)
+    with pytest.raises(AssertionError, match="context manager"):
+        exp.add(run.Script(inline="echo outside"))
+
+
+@pytest.mark.parametrize("operation", ["status", "cancel", "logs", "reset"])
+def test_other_experiment_restores_active_context(temp_dir, operation):
+    other = Experiment("other")
+    if operation == "reset":
+        other._prepare()
+        Path(other._exp_dir, Experiment._DONE_FILE).touch()
+
+    with Experiment("active") as active:
+        if operation == "status":
+            assert other.status(return_dict=True) == {}
+        elif operation == "cancel":
+            other.cancel("missing")
+        elif operation == "logs":
+            other.logs("missing")
+        else:
+            other.reset()
+
+        assert active.add(run.Script(inline="echo active"), name="next") == "next"
+
+
+def test_status_restores_context_on_tunnel_error(temp_dir):
+    other = Experiment("other")
+    with Experiment("active") as active:
+        with patch.object(other, "_initialize_tunnels", side_effect=OSError("unreachable")):
+            with pytest.raises(OSError, match="unreachable"):
+                other.status()
+
+        assert active.add(run.Script(inline="echo active"), name="next") == "next"
+
+
 @patch("nemo_run.run.experiment.get_runner")
 def test_experiment_status(mock_get_runner, temp_dir):
     """Test experiment status functionality."""
