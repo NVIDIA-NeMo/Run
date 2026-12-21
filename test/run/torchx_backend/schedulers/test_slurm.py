@@ -230,6 +230,7 @@ def test_describe(slurm_scheduler):
         ("RUNNING", "COMPLETED", AppState.RUNNING, "RUNNING"),
         ("PENDING", "COMPLETED", AppState.PENDING, "PENDING"),
         ("FAILED", "RUNNING", AppState.RUNNING, "RUNNING"),
+        ("COMPLETING", "COMPLETED", AppState.UNKNOWN, "COMPLETING"),
         ("OUT_OF_MEMORY", "COMPLETED", AppState.FAILED, "OUT_OF_MEMORY"),
         ("FAILED", "CANCELLED", AppState.FAILED, "FAILED"),
         ("OUT_OF_MEMORY", "TIMEOUT", AppState.FAILED, "OUT_OF_MEMORY"),
@@ -253,7 +254,7 @@ def test_describe_heterogeneous_job(slurm_scheduler, mocker, first, second, expe
         assert result.state == expected
         assert result.msg == message
         assert {role.role: role.replicas[0].state for role in result.roles_statuses} == {
-            "trainer": SLURM_STATES[first.split()[0]],
+            "trainer": SLURM_STATES.get(first.split()[0], AppState.UNKNOWN),
             "server": SLURM_STATES[second.split()[0]],
         }
 
@@ -292,6 +293,34 @@ def test_list(slurm_scheduler):
     assert len(result) == 1
     assert result[0].app_id == "12345"
     assert result[0].state == AppState.SUCCEEDED
+
+
+@pytest.mark.parametrize(
+    ("trainer_state", "expected"),
+    [
+        ("RUNNING", AppState.RUNNING),
+        (["OUT_OF_MEMORY"], AppState.FAILED),
+        (["PENDING", "REQUEUED"], AppState.PENDING),
+        (["COMPLETING"], AppState.UNKNOWN),
+        ([], AppState.UNKNOWN),
+    ],
+)
+def test_list_heterogeneous_job(slurm_scheduler, trainer_state, expected):
+    slurm_scheduler.tunnel = mock.MagicMock()
+    leader = {"job_id": 12345, "het": {"job_id": 12345}, "state": {"current": "COMPLETED"}}
+    trainer = {"job_id": 12346, "het": {"job_id": 12345}, "state": {"current": trainer_state}}
+    for components in ([leader, trainer], [trainer, leader]):
+        jobs = [
+            *components,
+            dict(leader, cluster="other"),
+            {"job_id": 12347, "het": {"job_id": 0}, "state": {"current": "RUNNING"}},
+        ]
+        slurm_scheduler.tunnel.run.return_value.stdout = json.dumps({"jobs": jobs})
+        assert [(app.app_id, app.state) for app in slurm_scheduler.list()] == [
+            ("12345", expected),
+            ("12345", AppState.SUCCEEDED),
+            ("12347", AppState.RUNNING),
+        ]
 
 
 def test_log_iter(slurm_scheduler):

@@ -71,6 +71,28 @@ log: logging.Logger = logging.getLogger(__name__)
 SLURM_JOB_DIRS = os.path.join(get_nemorun_home(), ".slurm_jobs")
 
 
+# Keep polling until every reported component is terminal. Once all finish,
+# failure takes precedence over cancellation and success.
+_COMPONENT_PRIORITY = (
+    AppState.RUNNING,
+    AppState.PENDING,
+    AppState.UNKNOWN,
+    AppState.FAILED,
+    AppState.CANCELLED,
+    AppState.SUCCEEDED,
+)
+
+
+def _component_state(state: str | list[str] | None) -> AppState:
+    # Newer sacct JSON reports the primary state followed by optional flags.
+    if not state:
+        return AppState.UNKNOWN
+    if isinstance(state, list):
+        state = state[0]
+    # The text form can include a reason ("CANCELLED by 1000") or a trailing "+".
+    return SLURM_STATES.get(state.partition(" ")[0].rstrip("+"), AppState.UNKNOWN)
+
+
 class SlurmTunnelScheduler(SchedulerMixin, SlurmScheduler):  # type: ignore
     def __init__(
         self, session_name: str, experiment: Optional[run_experiment.Experiment] = None
@@ -348,13 +370,7 @@ class SlurmTunnelScheduler(SchedulerMixin, SlurmScheduler):  # type: ignore
         for index in sorted(allocations):
             row = allocations[index]
             state = row["State"]
-            state_enum = None
-            for slurm_state, app_state_enum in SLURM_STATES.items():
-                if state.startswith(slurm_state):
-                    state_enum = app_state_enum
-                    break
-
-            assert state_enum, f"failed to translate slurm state {state} to torchx state"
+            state_enum = _component_state(state)
             component_states.append((state_enum, state))
 
             _, _, role = row["JobName"].rpartition(".")
@@ -371,18 +387,9 @@ class SlurmTunnelScheduler(SchedulerMixin, SlurmScheduler):  # type: ignore
             )
             roles[role].num_replicas = len(replicas)
 
-        # sacct reports one row per heterogeneous component. Keep TorchX polling
-        # while any component is active, then prefer failure over cancellation.
-        precedence = (
-            AppState.RUNNING,
-            AppState.PENDING,
-            AppState.FAILED,
-            AppState.CANCELLED,
-            AppState.SUCCEEDED,
-        )
         app_state, msg = min(
             component_states,
-            key=lambda item: precedence.index(item[0]),
+            key=lambda item: _COMPONENT_PRIORITY.index(item[0]),
             default=(AppState.UNKNOWN, ""),
         )
         return DescribeAppResponse(
@@ -400,10 +407,25 @@ class SlurmTunnelScheduler(SchedulerMixin, SlurmScheduler):  # type: ignore
         assert self.tunnel, "Tunnel is None."
         p = self.tunnel.run("sacct --json -S1970-01-01-00:00:01")
         output_json = json.loads(p.stdout.strip())
-        return [
-            ListAppResponse(app_id=str(job["job_id"]), state=SLURM_STATES[job["state"]["current"]])
-            for job in output_json["jobs"]
-        ]
+        apps: list[ListAppResponse] = []
+        groups: dict[tuple[str | None, int], ListAppResponse] = {}
+        for job in output_json["jobs"]:
+            state = _component_state(job["state"].get("current"))
+            leader = (job.get("het") or {}).get("job_id")
+            if not leader:
+                apps.append(ListAppResponse(app_id=str(job["job_id"]), state=state))
+                continue
+
+            # The accounting records have distinct job IDs. Only the shared
+            # heterogeneous ID identifies the handle returned by sbatch.
+            key = (job.get("cluster"), leader)
+            if key not in groups:
+                groups[key] = ListAppResponse(app_id=str(leader), state=state)
+                apps.append(groups[key])
+            else:
+                app = groups[key]
+                app.state = min(app.state, state, key=_COMPONENT_PRIORITY.index)
+        return apps
 
     def log_iter(
         self,
