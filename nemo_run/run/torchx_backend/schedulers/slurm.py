@@ -22,6 +22,7 @@ import csv
 import json
 import logging
 import os
+import re
 import threading
 import time
 from dataclasses import asdict
@@ -333,7 +334,10 @@ class SlurmTunnelScheduler(SchedulerMixin, SlurmScheduler):  # type: ignore
         assert self.tunnel, "Tunnel is None."
         try:
             # SACCT_FORMAT can omit columns needed to identify and aggregate components.
-            p = self.tunnel.run(f"sacct --parsable2 -j {app_id} --format=JobID,State,JobName")
+            # Expand pending array ranges (e.g. 123_[2,10]) into individual allocations.
+            p = self.tunnel.run(
+                f"sacct --parsable2 -j {app_id} --format=JobID,State,JobName --array"
+            )
         except Exception as e:
             count = self._consecutive_sacct_failures.get(app_id, 0) + 1
             self._consecutive_sacct_failures[app_id] = count
@@ -354,14 +358,15 @@ class SlurmTunnelScheduler(SchedulerMixin, SlurmScheduler):  # type: ignore
 
         reader = csv.DictReader(output, delimiter="|")
 
-        # Ignore child steps (e.g. 123+0.batch) and order allocations by
-        # component offset so row order cannot change replica IDs or break ties.
+        # Match the job itself, heterogeneous components (123+2), or array
+        # tasks (123_2), excluding steps such as 123_2.batch. Sort numerically
+        # so row order cannot change replica IDs or break ties.
+        allocation = re.compile(rf"{re.escape(app_id)}(?:[+_]([0-9]+))?")
         allocations = {}
         for row in reader:
-            job_id, sep, offset = row["JobID"].partition("+")
-            if job_id != app_id or (sep and not offset.isdecimal()):
-                continue
-            allocations[int(offset) if sep else 0] = row
+            match = allocation.fullmatch(row["JobID"])
+            if match:
+                allocations[int(match[1] or 0)] = row
 
         roles = {}
         roles_statuses = {}
@@ -410,13 +415,12 @@ class SlurmTunnelScheduler(SchedulerMixin, SlurmScheduler):  # type: ignore
         groups: dict[tuple[str | None, int], ListAppResponse] = {}
         for job in output_json["jobs"]:
             state = _component_state(job["state"].get("current"))
-            leader = (job.get("het") or {}).get("job_id")
+            leader = (job.get("het") or {}).get("job_id") or (job.get("array") or {}).get("job_id")
             if not leader:
                 apps.append(ListAppResponse(app_id=str(job["job_id"]), state=state))
                 continue
 
-            # The accounting records have distinct job IDs. Only the shared
-            # heterogeneous ID identifies the handle returned by sbatch.
+            # Group by the handle returned by sbatch, not individual task IDs.
             key = (job.get("cluster"), leader)
             if key not in groups:
                 groups[key] = ListAppResponse(app_id=str(leader), state=state)

@@ -219,7 +219,7 @@ def test_describe(slurm_scheduler):
         result = slurm_scheduler.describe("existing_id")
         # A user's SACCT_FORMAT can omit any of the columns describe() needs.
         slurm_scheduler.tunnel.run.assert_called_once_with(
-            "sacct --parsable2 -j existing_id --format=JobID,State,JobName"
+            "sacct --parsable2 -j existing_id --format=JobID,State,JobName --array"
         )
         assert result is not None
         assert result.app_id == "existing_id"
@@ -261,6 +261,39 @@ def test_describe_heterogeneous_job(slurm_scheduler, mocker, first, second, expe
             "trainer": SLURM_STATES.get(first.split()[0], AppState.UNKNOWN),
             "server": SLURM_STATES[second.split()[0]],
         }
+
+
+@pytest.mark.parametrize(
+    "last, expected",
+    [
+        ("PENDING", AppState.PENDING),
+        ("OUT_OF_MEMORY", AppState.FAILED),
+        ("COMPLETED", AppState.SUCCEEDED),
+    ],
+)
+def test_describe_array_tasks(slurm_scheduler, mocker, last, expected):
+    tunnel = LocalTunnel(job_dir="/path/to/tunnel")
+    run = mocker.patch.object(LocalTunnel, "run")
+    mocker.patch(
+        "nemo_run.run.torchx_backend.schedulers.slurm._get_job_dirs",
+        return_value={"12345": ("/path/to/job", tunnel, "log*")},
+    )
+    run.return_value.stdout = (
+        "JobID|State|JobName\n"
+        f"12345_10|{last}|run.train\n"
+        "12345_2|COMPLETED|run.train\n"
+        "12345_10.batch|FAILED|batch\n"
+        "123456_1|RUNNING|other"
+    )
+    result = slurm_scheduler.describe("12345")
+    assert result.state == expected
+    assert result.msg == last
+    assert [(r.id, r.state) for r in result.roles_statuses[0].replicas] == [
+        (0, AppState.SUCCEEDED),
+        (1, expected),
+    ]
+    # Without --array, sacct may collapse queued tasks into a single 12345_[2,10] row.
+    assert "--array" in run.call_args.args[0].split()
 
 
 def test_describe_replica_ids_follow_component_order(slurm_scheduler, mocker):
@@ -309,15 +342,21 @@ def test_list(slurm_scheduler):
         ([], AppState.UNKNOWN),
     ],
 )
-def test_list_heterogeneous_job(slurm_scheduler, trainer_state, expected):
+@pytest.mark.parametrize("group", ["het", "array"])
+def test_list_grouped_job(slurm_scheduler, trainer_state, expected, group):
     slurm_scheduler.tunnel = mock.MagicMock()
-    leader = {"job_id": 12345, "het": {"job_id": 12345}, "state": {"current": "COMPLETED"}}
-    trainer = {"job_id": 12346, "het": {"job_id": 12345}, "state": {"current": trainer_state}}
+    leader = {"job_id": 12345, group: {"job_id": 12345}, "state": {"current": "COMPLETED"}}
+    trainer = {"job_id": 12346, group: {"job_id": 12345}, "state": {"current": trainer_state}}
     for components in ([leader, trainer], [trainer, leader]):
         jobs = [
             *components,
             dict(leader, cluster="other"),
-            {"job_id": 12347, "het": {"job_id": 0}, "state": {"current": "RUNNING"}},
+            {
+                "job_id": 12347,
+                "het": {"job_id": 0},
+                "array": {"job_id": 0},
+                "state": {"current": "RUNNING"},
+            },
         ]
         slurm_scheduler.tunnel.run.return_value.stdout = json.dumps({"jobs": jobs})
         assert [(app.app_id, app.state) for app in slurm_scheduler.list()] == [
