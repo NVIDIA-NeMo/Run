@@ -261,6 +261,8 @@ class SlurmTunnelScheduler(SchedulerMixin, SlurmScheduler):  # type: ignore
         if slurm_executor.dependencies:
             cmd = ["sbatch", "--requeue", "--parsable"]
             slurm_deps = slurm_executor.parse_deps()
+            if cluster := slurm_executor.dependency_cluster():
+                cmd.append(shlex.quote(f"--clusters={cluster}"))
             cmd.append(f"--dependency={slurm_executor.dependency_type}:{':'.join(slurm_deps)}")
             req.launch_cmd = cmd
 

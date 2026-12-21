@@ -173,6 +173,8 @@ class SlurmRayRequest:
 
         if self.executor.additional_parameters is not None:
             parameters.update(self.executor.additional_parameters)
+        if cluster := self.executor.dependency_cluster():
+            parameters["clusters"] = cluster
 
         sbatch_flags = []
         if self.executor.heterogeneous:

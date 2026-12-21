@@ -161,15 +161,11 @@ def test_schedule(slurm_scheduler, slurm_executor):
         mock_tunnel.run.assert_called_once()
 
 
-def test_cluster_qualified_handle(slurm_scheduler, slurm_executor, tmp_path, mocker):
-    """The handle from sbatch --parsable includes the selected cluster."""
-    mocker.patch(
-        "nemo_run.run.torchx_backend.schedulers.slurm.SLURM_JOB_DIRS", str(tmp_path / "jobs")
-    )
-    slurm_executor.experiment_id = "test"
-    slurm_executor.job_details.folder = str(tmp_path)
+@pytest.fixture
+def slurm_batch_request(slurm_executor):
+    slurm_executor.experiment_id = "demo"
     slurm_executor.poll_estimated_start_time = False
-    request = SlurmBatchRequest(
+    return SlurmBatchRequest(
         launch_cmd=["sbatch", "--parsable"],
         jobs=["train"],
         command_groups=[["echo", "train"]],
@@ -178,9 +174,19 @@ def test_cluster_qualified_handle(slurm_scheduler, slurm_executor, tmp_path, moc
         extra_env={},
     )
 
+
+def test_cluster_qualified_handle(
+    slurm_scheduler, slurm_executor, slurm_batch_request, tmp_path, mocker
+):
+    """The handle from sbatch --parsable includes the selected cluster."""
+    mocker.patch(
+        "nemo_run.run.torchx_backend.schedulers.slurm.SLURM_JOB_DIRS", str(tmp_path / "jobs")
+    )
+    slurm_executor.job_details.folder = str(tmp_path)
+
     with mock.patch.object(LocalTunnel, "run") as run:
         run.return_value.stdout = "12345;gpu-west\n"
-        app_id = slurm_scheduler.schedule(AppDryRunInfo(request, repr))
+        app_id = slurm_scheduler.schedule(AppDryRunInfo(slurm_batch_request, repr))
         assert app_id == "12345;gpu-west"
         assert app_id in _get_job_dirs()
 
@@ -222,8 +228,75 @@ def test_cluster_qualified_log_path(slurm_scheduler, slurm_executor, mocker):
 
 
 def test_cluster_qualified_dependency(slurm_executor):
-    slurm_executor.dependencies = ["slurm_tunnel://run/12345;gpu-west", "slurm_tunnel://run/456"]
+    slurm_executor.dependencies = [
+        "slurm_tunnel://run/12345;gpu-west",
+        "slurm_tunnel://run/456;gpu-west",
+    ]
     assert slurm_executor.parse_deps() == ["12345", "456"]
+
+
+@pytest.mark.parametrize(
+    "parent,clusters,expected_cluster",
+    [
+        ("314;west", "east,west", "west"),
+        ("314;west", None, "west"),
+        ("67108863;west", "all", "west"),
+        ("67108865;west", "east,west", None),  # Federated job ID
+        ("314", "east,west", None),
+    ],
+)
+@pytest.mark.parametrize("ray", [False, True])
+def test_dependency_placement(
+    slurm_scheduler,
+    slurm_executor,
+    slurm_batch_request,
+    mocker,
+    parent,
+    clusters,
+    expected_cluster,
+    ray,
+):
+    slurm_executor.dependencies = [f"slurm_tunnel://demo/{parent}"]
+    options = {"clusters": clusters} if clusters else {}
+    slurm_executor.additional_parameters = options.copy()
+    if ray:
+        from nemo_run.run.ray.slurm import SlurmRayRequest
+
+        slurm_batch_request = SlurmRayRequest(
+            name="train",
+            cluster_dir=slurm_executor.job_dir,
+            template_name="ray.sub.j2",
+            executor=slurm_executor,
+            launch_cmd=["sbatch", "--parsable"],
+        )
+    script = slurm_batch_request.materialize()
+    assert f"#SBATCH --clusters={expected_cluster or clusters}\n" in script
+    assert script.count("#SBATCH --clusters=") == 1
+    mocker.patch("nemo_run.run.torchx_backend.schedulers.slurm._save_job_dir")
+    with mock.patch.object(LocalTunnel, "run") as run:
+        run.return_value.stdout = "456"
+        slurm_scheduler.schedule(AppDryRunInfo(slurm_batch_request, repr))
+    args = run.call_args.args[0].split()
+    assert f"--dependency=afterok:{parent.partition(';')[0]}" in args
+    assert [a for a in args if a.startswith("--clusters=")] == (
+        [f"--clusters={expected_cluster}"] if expected_cluster else []
+    )
+    assert slurm_executor.additional_parameters == options
+
+
+@pytest.mark.parametrize(
+    "parents,clusters",
+    [
+        (["314;west", "314;east"], "west,east"),
+        (["314;west", "315"], "west,east"),
+        (["314;west"], "east"),
+    ],
+)
+def test_conflicting_dependency_clusters(slurm_executor, slurm_batch_request, parents, clusters):
+    slurm_executor.dependencies = [f"slurm_tunnel://demo/{parent}" for parent in parents]
+    slurm_executor.additional_parameters = {"clusters": clusters}
+    with pytest.raises(ValueError, match="cluster"):
+        slurm_batch_request.materialize()
 
 
 def test_cancel_existing(slurm_scheduler):
