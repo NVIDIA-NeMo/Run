@@ -400,11 +400,33 @@ class SlurmTunnelScheduler(SchedulerMixin, SlurmScheduler):  # type: ignore
         # Starttime will be modified when listing jobs by timeframe is supported
         assert self.tunnel, "Tunnel is None."
         p = self.tunnel.run("sacct --json -S1970-01-01-00:00:01")
-        output_json = json.loads(p.stdout.strip())
-        return [
-            ListAppResponse(app_id=str(job["job_id"]), state=SLURM_STATES[job["state"]["current"]])
-            for job in output_json["jobs"]
-        ]
+        jobs = json.loads(p.stdout.strip())["jobs"]
+        clusters = {job["cluster"] for job in jobs if job.get("cluster")}
+        # A default single-cluster sbatch can return a bare ID even when
+        # accounting reports a cluster. Preserve the registered handle.
+        qualify_all = len(clusters) > 1
+        registered = {}
+        if len(clusters) == 1:
+            try:
+                registered = _get_job_dirs(retries=1)
+            except OSError as e:
+                # Keep listing available without risking a different bare job.
+                log.warning("Could not read job dirs, keeping Slurm cluster names: %s", e)
+                qualify_all = True
+        apps = []
+        for job in jobs:
+            app_id = str(job["job_id"])
+            if cluster := job.get("cluster"):
+                qualified = f"{app_id};{cluster}"
+                if qualify_all or qualified in registered:
+                    app_id = qualified
+            current = job["state"]["current"]
+            if isinstance(current, list):
+                current = current[0] if current else None
+            apps.append(
+                ListAppResponse(app_id=app_id, state=SLURM_STATES.get(current, AppState.UNKNOWN))
+            )
+        return apps
 
     def log_iter(
         self,

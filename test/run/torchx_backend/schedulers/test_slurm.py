@@ -207,6 +207,39 @@ def test_cluster_qualified_handle(
         run.assert_called_with("scancel --clusters=gpu-west 12345", hide=False)
 
 
+@pytest.mark.parametrize("clusters", [["west"], ["east", "west"]])
+@pytest.mark.parametrize("state", ["RUNNING", ["RUNNING"]])
+def test_list_preserves_registered_cluster(slurm_scheduler, tmp_path, mocker, clusters, state):
+    """A listed handle must still select the job returned by sbatch."""
+    tunnel = LocalTunnel(job_dir=str(tmp_path))
+    slurm_scheduler.tunnel = tunnel
+    jobs = {"314": (str(tmp_path), tunnel, "log-*"), "314;west": (str(tmp_path), tunnel, "log-*")}
+    mocker.patch("nemo_run.run.torchx_backend.schedulers.slurm._get_job_dirs", return_value=jobs)
+    rows = [{"job_id": 314, "cluster": c, "state": {"current": state}} for c in clusters]
+    with mock.patch.object(LocalTunnel, "run") as run:
+        run.return_value.stdout = json.dumps({"jobs": rows})
+        apps = slurm_scheduler.list()
+        assert [app.app_id for app in apps] == [f"314;{c}" for c in clusters]
+        assert apps[-1].state == AppState.RUNNING
+        slurm_scheduler._cancel_existing(apps[-1].app_id)
+        run.assert_called_with("scancel --clusters=west 314", hide=False)
+
+
+def test_list_single_cluster_preserves_bare_registration(slurm_scheduler, tmp_path, mocker):
+    tunnel = LocalTunnel(job_dir=str(tmp_path))
+    slurm_scheduler.tunnel = tunnel
+    registry = mocker.patch(
+        "nemo_run.run.torchx_backend.schedulers.slurm._get_job_dirs",
+        return_value={"314": (str(tmp_path), tunnel, "log-*")},
+    )
+    job = {"job_id": 314, "cluster": "west", "state": {"current": "RUNNING"}}
+    with mock.patch.object(LocalTunnel, "run") as run:
+        run.return_value.stdout = json.dumps({"jobs": [job]})
+        assert slurm_scheduler.list()[0].app_id == "314"
+        registry.side_effect = OSError("registry unavailable")
+        assert slurm_scheduler.list()[0].app_id == "314;west"
+
+
 def test_cluster_qualified_log_path(slurm_scheduler, slurm_executor, mocker):
     app_id = "12345;gpu-west"
     mocker.patch(
