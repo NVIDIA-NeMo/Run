@@ -161,6 +161,71 @@ def test_schedule(slurm_scheduler, slurm_executor):
         mock_tunnel.run.assert_called_once()
 
 
+def test_cluster_qualified_handle(slurm_scheduler, slurm_executor, tmp_path, mocker):
+    """The handle from sbatch --parsable includes the selected cluster."""
+    mocker.patch(
+        "nemo_run.run.torchx_backend.schedulers.slurm.SLURM_JOB_DIRS", str(tmp_path / "jobs")
+    )
+    slurm_executor.experiment_id = "test"
+    slurm_executor.job_details.folder = str(tmp_path)
+    slurm_executor.poll_estimated_start_time = False
+    request = SlurmBatchRequest(
+        launch_cmd=["sbatch", "--parsable"],
+        jobs=["train"],
+        command_groups=[["echo", "train"]],
+        executor=slurm_executor,
+        max_retries=0,
+        extra_env={},
+    )
+
+    with mock.patch.object(LocalTunnel, "run") as run:
+        run.return_value.stdout = "12345;gpu-west\n"
+        app_id = slurm_scheduler.schedule(AppDryRunInfo(request, repr))
+        assert app_id == "12345;gpu-west"
+        assert app_id in _get_job_dirs()
+
+        run.return_value.stdout = "JobID|State|JobName\n12345|RUNNING|train.worker\n"
+        response = slurm_scheduler.describe(app_id)
+        assert response.app_id == app_id
+        assert response.state == AppState.RUNNING
+        assert run.call_args.args[0].startswith("sacct --parsable2 --clusters=gpu-west -j 12345")
+
+        run.return_value.stdout = "12345|2026-01-01T10:00:00|RUNNING"
+        run.return_value.return_code = 0
+        slurm_scheduler._poll_job_start_time(app_id, slurm_executor.tunnel, threading.Event())
+        assert run.call_args.args[0] == (
+            "squeue --start --noheader --clusters=gpu-west -j 12345 -o '%i|%S|%T'"
+        )
+
+        slurm_scheduler._cancel_existing(app_id)
+        run.assert_called_with("scancel --clusters=gpu-west 12345", hide=False)
+
+
+def test_cluster_qualified_log_path(slurm_scheduler, slurm_executor, mocker):
+    app_id = "12345;gpu-west"
+    mocker.patch(
+        "nemo_run.run.torchx_backend.schedulers.slurm._get_job_dirs",
+        return_value={app_id: ("/jobs/train", slurm_executor.tunnel, "log-*_%j.out")},
+    )
+    iterator = mocker.patch("nemo_run.run.torchx_backend.schedulers.slurm.TunnelLogIterator")
+    slurm_scheduler.log_iter(app_id, "train")
+    assert iterator.call_args.args[:2] == (app_id, "/jobs/train/sbatch_train_12345.out")
+
+    # The remote glob also expands %j, while status needs the complete handle.
+    scheduler = mock.Mock()
+    scheduler.describe.return_value = mock.Mock(state=AppState.SUCCEEDED)
+    scheduler.tunnel.run.return_value.stdout = "log-train_12345.out"
+    logs = TunnelLogIterator(app_id, "out", "/jobs", scheduler, ls_term="log-*_%j.out")
+    logs._check_finished()
+    scheduler.describe.assert_called_once_with(app_id)
+    scheduler.tunnel.run.assert_called_once_with("ls -1 log-*_12345.out 2> /dev/null", warn=True)
+
+
+def test_cluster_qualified_dependency(slurm_executor):
+    slurm_executor.dependencies = ["slurm_tunnel://run/12345;gpu-west", "slurm_tunnel://run/456"]
+    assert slurm_executor.parse_deps() == ["12345", "456"]
+
+
 def test_cancel_existing(slurm_scheduler):
     # Test with non-existing app_id
     with mock.patch("nemo_run.run.torchx_backend.schedulers.slurm._get_job_dirs", return_value={}):

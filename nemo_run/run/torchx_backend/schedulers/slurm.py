@@ -22,6 +22,7 @@ import csv
 import json
 import logging
 import os
+import shlex
 import threading
 import time
 from dataclasses import asdict
@@ -69,6 +70,12 @@ MAX_CONSECUTIVE_SACCT_FAILURES = 30
 
 log: logging.Logger = logging.getLogger(__name__)
 SLURM_JOB_DIRS = os.path.join(get_nemorun_home(), ".slurm_jobs")
+
+
+def _slurm_target(app_id: str) -> tuple[str, str]:
+    """Keep the full sbatch --parsable handle in TorchX, but target its cluster explicitly."""
+    job_id, _, cluster = app_id.partition(";")
+    return job_id, f" --clusters={shlex.quote(cluster)}" if cluster else ""
 
 
 class SlurmTunnelScheduler(SchedulerMixin, SlurmScheduler):  # type: ignore
@@ -201,11 +208,13 @@ class SlurmTunnelScheduler(SchedulerMixin, SlurmScheduler):  # type: ignore
     def _poll_job_start_time(
         self, job_id: str, tunnel: Tunnel, stop_event: threading.Event
     ) -> None:
+        allocation_id, cluster_arg = _slurm_target(job_id)
         attempt = 0
         while not stop_event.is_set():
             try:
                 result = tunnel.run(
-                    f"squeue --start --noheader -j {job_id} -o '%i|%S|%T'",
+                    f"squeue --start --noheader{cluster_arg} "
+                    f"-j {shlex.quote(allocation_id)} -o '%i|%S|%T'",
                     warn=True,
                     hide=True,
                 )
@@ -290,7 +299,8 @@ class SlurmTunnelScheduler(SchedulerMixin, SlurmScheduler):  # type: ignore
             return None
 
         assert self.tunnel, "Tunnel is None."
-        self.tunnel.run(f"scancel {app_id}", hide=False)
+        job_id, cluster_arg = _slurm_target(app_id)
+        self.tunnel.run(f"scancel{cluster_arg} {shlex.quote(job_id)}", hide=False)
 
         if app_id in self._start_time_stop_events:
             self._start_time_stop_events.pop(app_id).set()
@@ -309,9 +319,10 @@ class SlurmTunnelScheduler(SchedulerMixin, SlurmScheduler):  # type: ignore
             return None
 
         assert self.tunnel, "Tunnel is None."
+        allocation_id, cluster_arg = _slurm_target(app_id)
         try:
             p = self.tunnel.run(
-                f"sacct --parsable2 -j {app_id}",
+                f"sacct --parsable2{cluster_arg} -j {shlex.quote(allocation_id)}",
             )
         except Exception as e:
             count = self._consecutive_sacct_failures.get(app_id, 0) + 1
@@ -339,7 +350,7 @@ class SlurmTunnelScheduler(SchedulerMixin, SlurmScheduler):  # type: ignore
         app_state = AppState.UNKNOWN
         for i, row in enumerate(reader):
             job_id, *parts = row["JobID"].split("+")
-            if job_id != app_id:
+            if job_id != allocation_id:
                 continue
             if len(parts) > 0 and "." in parts[0]:
                 # we only care about the worker not the child jobs
@@ -412,7 +423,8 @@ class SlurmTunnelScheduler(SchedulerMixin, SlurmScheduler):  # type: ignore
             self._initialize_tunnel(tunnel_cfg)
 
             local_paths = SlurmJobDetails(folder=local_dir, job_name=role_name)
-            local_file = str(local_paths.stdout).replace("%j", app_id)
+            job_id, _ = _slurm_target(app_id)
+            local_file = str(local_paths.stdout).replace("%j", job_id)
 
             iterator = TunnelLogIterator(
                 app_id,
@@ -471,6 +483,7 @@ class TunnelLogIterator(LogIterator):
 
         if self._scheduler.tunnel:
             try:
+                job_id, _ = _slurm_target(self._app_id)
                 for _ in range(5):
                     extension = os.path.splitext(self._log_file)[1]
                     ls_term = (
@@ -478,7 +491,7 @@ class TunnelLogIterator(LogIterator):
                         if self._ls_term
                         else os.path.join(self._remote_dir, f"log*{extension}")
                     )
-                    ls_term = ls_term.replace("%j", self._app_id)
+                    ls_term = ls_term.replace("%j", job_id)
                     ls_output = self._scheduler.tunnel.run(
                         f"ls -1 {ls_term} 2> /dev/null",
                         warn=True,

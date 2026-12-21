@@ -713,7 +713,8 @@ class SlurmExecutor(Executor):
 
             # path is of the form ["", "app_id", "master", "0"]
             path = path_str.split("/")
-            job_id = path[1]
+            # sbatch --parsable may append the cluster, but --dependency takes job IDs.
+            job_id = path[1].partition(";")[0]
             deps.append(job_id)
 
         return deps
