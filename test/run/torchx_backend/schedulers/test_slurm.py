@@ -26,7 +26,7 @@ from torchx.schedulers.api import AppDryRunInfo
 from torchx.specs import AppDef, AppState, Role
 
 from nemo_run.core.execution.slurm import SlurmBatchRequest, SlurmExecutor
-from nemo_run.core.tunnel.client import LocalTunnel
+from nemo_run.core.tunnel.client import LocalTunnel, SSHTunnel
 from nemo_run.exceptions import PersistentSacctFailure
 from nemo_run.run.torchx_backend.schedulers.slurm import (
     MAX_CONSECUTIVE_SACCT_FAILURES,
@@ -238,6 +238,36 @@ def test_list_single_cluster_preserves_bare_registration(slurm_scheduler, tmp_pa
         assert slurm_scheduler.list()[0].app_id == "314"
         registry.side_effect = OSError("registry unavailable")
         assert slurm_scheduler.list()[0].app_id == "314;west"
+
+
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [
+        ({"host": "east"}, "314;west"),
+        ({"user": "other"}, "314;west"),
+        ({"port": 2222}, "314;west"),
+        ({}, "314"),
+    ],
+)
+def test_list_bare_id_is_local_to_login(slurm_scheduler, tmp_path, mocker, target, expected):
+    login = {"host": "west", "user": "alice"}
+    slurm_scheduler.tunnel = SSHTunnel(job_dir=str(tmp_path), **login)
+    saved = SSHTunnel(job_dir=str(tmp_path / "old"), **(login | target))
+    mocker.patch(
+        "nemo_run.run.torchx_backend.schedulers.slurm._get_job_dirs",
+        return_value={"314": (saved.job_dir, saved, "log-*")},
+    )
+    job = {"job_id": 314, "cluster": "west", "state": {"current": "RUNNING"}}
+    with mock.patch.object(SSHTunnel, "run") as run:
+        run.return_value.stdout = json.dumps({"jobs": [job]})
+        app = slurm_scheduler.list()[0]
+        assert app.app_id == expected
+        slurm_scheduler._cancel_existing(app.app_id)
+        if expected == "314":
+            run.assert_called_with("scancel 314", hide=False)
+        else:
+            # The only registration belongs to an unrelated job.
+            run.assert_called_once()
 
 
 def test_cluster_qualified_log_path(slurm_scheduler, slurm_executor, mocker):

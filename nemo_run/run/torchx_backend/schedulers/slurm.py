@@ -77,6 +77,12 @@ log: logging.Logger = logging.getLogger(__name__)
 SLURM_JOB_DIRS = os.path.join(get_nemorun_home(), ".slurm_jobs")
 
 
+def _slurm_login(tunnel: Tunnel) -> tuple[str, int | None] | None:
+    # Tunnel.key identifies user@host. Different SSH ports can lead to
+    # different clusters, while the job directory varies per experiment.
+    return (tunnel.key, tunnel.port) if isinstance(tunnel, SSHTunnel) else None
+
+
 class SlurmTunnelScheduler(SchedulerMixin, SlurmScheduler):  # type: ignore
     def __init__(
         self, session_name: str, experiment: Optional[run_experiment.Experiment] = None
@@ -418,7 +424,14 @@ class SlurmTunnelScheduler(SchedulerMixin, SlurmScheduler):  # type: ignore
             app_id = str(job["job_id"])
             if cluster := job.get("cluster"):
                 qualified = f"{app_id};{cluster}"
-                if qualify_all or qualified in registered:
+                # A bare registry entry on another login would redirect
+                # describe() and cancellation to an unrelated allocation.
+                bare = registered.get(app_id)
+                if (
+                    qualify_all
+                    or qualified in registered
+                    or (bare is not None and _slurm_login(bare[1]) != _slurm_login(self.tunnel))
+                ):
                     app_id = qualified
             current = job["state"]["current"]
             if isinstance(current, list):
