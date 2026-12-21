@@ -333,6 +333,39 @@ class TestDockerContainer:
         assert container.extra_env == {"EXTRA": "value"}
         assert container.executor.experiment_id == "exp123"
 
+    @pytest.mark.parametrize("outcome", ["created", "other_attempt", "remove_error"])
+    def test_run_lost_response(self, mock_docker_client, mock_container, outcome):
+        executor = DockerExecutor(container_image="test:latest", network="host")
+        executor.experiment_id = "exp123"
+        container = DockerContainer(
+            name="worker", command=["train"], executor=executor, extra_env={}
+        )
+        error = ConnectionError("lost start response")
+        containers = mock_docker_client.containers
+        containers.get.return_value = mock_container
+        if outcome == "other_attempt":
+            # A previous attempt may still own this exact name and job ID.
+            container.run(mock_docker_client, "job123")
+            mock_container.labels = containers.run.call_args.kwargs["labels"]
+            containers.get.assert_not_called()
+
+        def lose_response(*args, labels, **kwargs):
+            if outcome != "other_attempt":
+                mock_container.labels = labels
+            raise error
+
+        containers.run.side_effect = lose_response
+        if outcome == "remove_error":
+            mock_container.remove.side_effect = RuntimeError("remove failed")
+
+        with pytest.raises(ConnectionError) as exc:
+            container.run(mock_docker_client, "job123")
+        assert exc.value is error
+        if outcome == "other_attempt":
+            mock_container.remove.assert_not_called()
+        else:
+            mock_container.remove.assert_called_once_with(force=True)
+
     def test_get_container(self, mock_docker_client, mock_container):
         """Test get_container method."""
         executor = DockerExecutor(container_image="test:latest")

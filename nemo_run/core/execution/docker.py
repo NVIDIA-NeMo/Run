@@ -20,6 +20,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional, Type
@@ -56,6 +57,7 @@ NETWORK = "nemo_run"
 LABEL_EXPERIMENT_ID: str = "nemo-run/experiment-id"
 LABEL_NAME: str = "nemo-run/name"
 LABEL_ID: str = "nemo-run/id"
+LABEL_LAUNCH_ID: str = "nemo-run/launch-id"
 
 logger = logging.getLogger(__name__)
 
@@ -237,6 +239,7 @@ class DockerContainer:
     extra_env: dict[str, str]
 
     def run(self, client: "DockerClient", id: str) -> "Container":
+        from docker.errors import NotFound
         from docker.types import DeviceRequest, Ulimit
 
         container_kwargs = {}
@@ -288,23 +291,38 @@ class DockerContainer:
         command = f'bash -c "{command}{tee_cmd}{save_status_cmd}"'
 
         ensure_network(client=client, network=self.executor.network)
-        return client.containers.run(
-            self.executor.container_image,
-            command,
-            detach=True,
-            remove=True,
-            name=self.name,
-            hostname=self.name[-32:],
-            network=self.executor.network,
-            working_dir=f"/{RUNDIR_NAME}/code",
-            labels={
-                LABEL_EXPERIMENT_ID: self.executor.experiment_id,
-                LABEL_NAME: self.name,
-                LABEL_ID: id,
-            },
-            environment=self.executor.env_vars | self.extra_env,
-            **container_kwargs,
-        )
+        launch_id = uuid.uuid4().hex
+        try:
+            return client.containers.run(
+                self.executor.container_image,
+                command,
+                detach=True,
+                remove=True,
+                name=self.name,
+                hostname=self.name[-32:],
+                network=self.executor.network,
+                working_dir=f"/{RUNDIR_NAME}/code",
+                labels={
+                    LABEL_EXPERIMENT_ID: self.executor.experiment_id,
+                    LABEL_NAME: self.name,
+                    LABEL_ID: id,
+                    LABEL_LAUNCH_ID: launch_id,
+                },
+                environment=self.executor.env_vars | self.extra_env,
+                **container_kwargs,
+            )
+        except BaseException:
+            # Docker may have created or started the container before the SDK
+            # lost the response. A prior attempt can share both name and job ID.
+            try:
+                created = client.containers.get(self.name)
+                if created.labels.get(LABEL_LAUNCH_ID) == launch_id:
+                    created.remove(force=True)
+            except NotFound:
+                pass
+            except Exception as e:
+                logger.warning("Failed to clean up container %s for %s: %s", self.name, id, e)
+            raise
 
     def get_container(self, client: "DockerClient", id: str) -> Optional["Container"]:
         containers = client.containers.list(
@@ -344,12 +362,35 @@ class DockerJobRequest:
     def __repr__(self) -> str:
         return str(self)
 
-    def run(self, client: "DockerClient") -> list["Container"]:
+    def run(self, client: "DockerClient", *, persist: bool = False) -> list["Container"]:
+        """Start the job and optionally save it before handing it to the scheduler."""
         container_details = []
-        for container in self.containers:
-            container_details.append(container.run(client=client, id=self.id))
+        try:
+            for container in self.containers:
+                container_details.append(container.run(client=client, id=self.id))
+            if persist:
+                self.save()
+        except BaseException:
+            self.remove_started(container_details)
+            raise
 
         return container_details
+
+    def remove_started(self, started: list["Container"]) -> list["Container"]:
+        """Remove only this launch's containers and return any that need a retry."""
+        from docker.errors import NotFound
+
+        failed = []
+        for container in reversed(started):
+            try:
+                container.remove(force=True)
+            except NotFound:
+                # A stopped container can already have been auto-removed.
+                pass
+            except Exception as e:
+                logger.warning("Failed to remove container %s for %s: %s", container.id, self.id, e)
+                failed.append(container)
+        return failed[::-1]
 
     def get_containers(self, client: "DockerClient") -> list["Container"]:
         return client.containers.list(all=True, filters={"label": f"{LABEL_ID}={self.id}"})
