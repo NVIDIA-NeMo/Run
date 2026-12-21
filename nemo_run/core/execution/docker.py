@@ -371,18 +371,26 @@ class DockerJobRequest:
             if persist:
                 self.save()
         except BaseException:
-            # The scheduler cannot cancel an unregistered job. Only remove containers
-            # returned by this attempt, even if a later launch hit a name conflict.
-            for started in reversed(container_details):
-                try:
-                    started.remove(force=True)
-                except Exception as e:
-                    logger.warning(
-                        "Failed to remove container %s for %s: %s", started.id, self.id, e
-                    )
+            self.remove_started(container_details)
             raise
 
         return container_details
+
+    def remove_started(self, started: list["Container"]) -> list["Container"]:
+        """Remove only this launch's containers and return any that need a retry."""
+        from docker.errors import NotFound
+
+        failed = []
+        for container in reversed(started):
+            try:
+                container.remove(force=True)
+            except NotFound:
+                # A stopped container can already have been auto-removed.
+                pass
+            except Exception as e:
+                logger.warning("Failed to remove container %s for %s: %s", container.id, self.id, e)
+                failed.append(container)
+        return failed[::-1]
 
     def get_containers(self, client: "DockerClient") -> list["Container"]:
         return client.containers.list(all=True, filters={"label": f"{LABEL_ID}={self.id}"})

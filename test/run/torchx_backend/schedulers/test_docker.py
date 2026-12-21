@@ -118,7 +118,7 @@ def test_schedule(docker_scheduler, mock_app_def, docker_executor):
         mock.patch.object(DockerContainer, "run") as mock_run,
     ):
         mock_package.return_value = None
-        mock_run.return_value = ("test_container_id", "RUNNING")
+        mock_run.return_value = mock.Mock()
 
         # Set job_name on executor
         docker_executor.job_name = "test_job"
@@ -157,6 +157,62 @@ def test_schedule_rolls_back_started_containers(docker_scheduler, docker_executo
     assert save.call_count == (1 if failure == "save" else 0)
     for container in started:
         container.remove.assert_called_once_with(force=True)
+    assert not docker_scheduler._scheduled_reqs
+
+
+def test_close_does_not_remove_a_replacement(docker_scheduler, docker_executor):
+    from docker.errors import NotFound
+
+    client = mock.Mock()
+    docker_scheduler._DockerWorkspaceMixin__docker_client = client
+    container = DockerContainer(
+        name="worker", command=["train"], executor=docker_executor, extra_env={}
+    )
+    req = DockerJobRequest(id="train", executor=docker_executor, containers=[container])
+    started = mock.Mock()
+    replacement = mock.Mock()
+    with (
+        mock.patch.object(DockerExecutor, "package"),
+        mock.patch.object(DockerContainer, "run", return_value=started),
+        mock.patch.object(req, "save"),
+    ):
+        docker_scheduler.schedule(AppDryRunInfo(req, repr))
+
+    # The worker auto-removed. Another scheduler retried the same dryrun,
+    # so looking it up by job ID and name now returns a different container.
+    started.remove.side_effect = NotFound("worker has exited")
+    client.containers.list.return_value = [replacement]
+    docker_scheduler.close()
+    docker_scheduler.close()
+    replacement.remove.assert_not_called()
+    started.remove.assert_called_once_with(force=True)
+
+
+def test_close_retries_only_failed_removals(docker_scheduler, docker_executor):
+    docker_scheduler._DockerWorkspaceMixin__docker_client = mock.Mock()
+    containers = [
+        DockerContainer(name=name, command=["train"], executor=docker_executor, extra_env={})
+        for name in ("leader", "worker")
+    ]
+    req = DockerJobRequest(id="train", executor=docker_executor, containers=containers)
+    leader, worker = mock.Mock(), mock.Mock()
+    client = docker_scheduler._docker_client
+    client.containers.list.side_effect = [[leader], [worker], [], [worker]]
+    worker.remove.side_effect = [RuntimeError("temporarily unavailable"), None]
+    with (
+        mock.patch.object(DockerExecutor, "package"),
+        mock.patch.object(DockerContainer, "run", side_effect=[leader, worker]),
+        mock.patch.object(req, "save"),
+    ):
+        docker_scheduler.schedule(AppDryRunInfo(req, repr))
+
+    docker_scheduler.close()
+    leader.remove.assert_called_once_with(force=True)
+    worker.remove.assert_called_once_with(force=True)
+    docker_scheduler.close()
+    leader.remove.assert_called_once_with(force=True)
+    assert worker.remove.call_args_list == [mock.call(force=True), mock.call(force=True)]
+    client.containers.list.assert_not_called()
     assert not docker_scheduler._scheduled_reqs
 
 

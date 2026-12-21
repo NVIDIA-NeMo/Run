@@ -19,7 +19,7 @@ import logging
 import os
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import TYPE_CHECKING, Any, Iterable, Optional
 
 from torchx.schedulers.api import (
     AppDryRunInfo,
@@ -52,6 +52,9 @@ from nemo_run.core.execution.docker import (
 )
 from nemo_run.run.torchx_backend.schedulers.api import SchedulerMixin
 
+if TYPE_CHECKING:
+    from docker.models.containers import Container
+
 log: logging.Logger = logging.getLogger(__name__)
 
 
@@ -59,7 +62,7 @@ class PersistentDockerScheduler(SchedulerMixin, DockerScheduler):  # type: ignor
     def __init__(self, session_name: str) -> None:
         # NOTE: make sure any new init options are supported in create_scheduler(...)
         super().__init__(session_name)
-        self._scheduled_reqs: list[DockerJobRequest] = []
+        self._scheduled_reqs: list[tuple[DockerJobRequest, list["Container"]]] = []
 
     def _submit_dryrun(self, app: AppDef, cfg: Executor) -> AppDryRunInfo[DockerJobRequest]:  # type: ignore
         assert isinstance(cfg, DockerExecutor), (
@@ -128,8 +131,8 @@ class PersistentDockerScheduler(SchedulerMixin, DockerScheduler):  # type: ignor
                     )
             container.executor.volumes.append(f"{req.executor.job_dir}:/{RUNDIR_NAME}")
 
-        req.run(client=client, persist=True)
-        self._scheduled_reqs.append(req)
+        started = req.run(client=client, persist=True)
+        self._scheduled_reqs.append((req, started))
         return req.id
 
     def describe(self, app_id: str) -> Optional[DescribeAppResponse]:
@@ -283,11 +286,13 @@ class PersistentDockerScheduler(SchedulerMixin, DockerScheduler):  # type: ignor
             container.delete(client=self._docker_client, id=req.id)
 
     def close(self) -> None:
-        # terminate all apps
-        for req in self._scheduled_reqs:
+        # Another scheduler may have retried the same request with identical
+        # names and labels. Keep the original Docker handles until cleanup.
+        scheduled, self._scheduled_reqs = self._scheduled_reqs, []
+        for req, started in scheduled:
             log.debug(f"Terminating app: {req.id}")
-            for container in req.containers:
-                container.delete(client=self._docker_client, id=req.id)
+            if failed := req.remove_started(started):
+                self._scheduled_reqs.append((req, failed))
 
     def __del__(self) -> None:
         try:
