@@ -659,6 +659,30 @@ def test_dependencies_between_jobs(temp_dir):
         assert exp.jobs[1].dependencies == ["job1"]
 
 
+@pytest.mark.parametrize("failure", ["enter", "progress", "close"])
+def test_nested_experiment_restores_context_on_error(temp_dir, failure):
+    with Experiment("active") as active:
+        other = Experiment("other")
+        other._runner = MagicMock()
+        error = OSError("output unavailable")
+        if failure == "enter":
+            other.console = MagicMock()
+            other.console.rule.side_effect = error
+        elif failure == "progress":
+            other._live_progress = MagicMock()
+            other._live_progress.stop.side_effect = error
+        else:
+            other._runner.close.side_effect = error
+
+        with pytest.raises(OSError, match="output unavailable"):
+            with other:
+                pass
+
+        assert active.add(run.Script(inline="echo active"), name="next") == "next"
+        if failure != "enter":
+            other._runner.close.assert_called_once()
+
+
 def test_status_does_not_leave_experiment_active(temp_dir):
     exp = Experiment("standalone")
     exp.status(return_dict=True)
@@ -1065,15 +1089,9 @@ def test_cleanup(temp_dir):
         mock_runner = MagicMock()
         exp._runner = mock_runner
 
-        # Use patch.object with autospec to avoid token type issues
-        with patch.object(exp, "_current_experiment_token", None):
-            # Call cleanup
-            exp._cleanup()
-
-            # Verify tunnel cleanup was called
-            mock_tunnel.cleanup.assert_called_once()
-            # Verify runner close was called
-            mock_runner.close.assert_called_once()
+        exp._cleanup()
+        mock_tunnel.cleanup.assert_called_once()
+        mock_runner.close.assert_called_once()
 
 
 # Add test for the _get_sorted_dirs function

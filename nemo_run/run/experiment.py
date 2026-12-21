@@ -1169,19 +1169,12 @@ For more information about `run.Config` and `run.Partial`, please refer to https
 
         self._runner.close()
 
-        if (
-            _current_experiment is not None
-            and _current_experiment.get(None)
-            and self._current_experiment_token
-        ):
-            _current_experiment.reset(self._current_experiment_token)
-            self._current_experiment_token = None
-
     def __enter__(self) -> "Experiment":
-        self._current_experiment_token = _current_experiment.set(self)
         self.console.rule(
             f"[bold magenta]Entering Experiment {self._title} with id: {self._id}",
         )
+        # Python won't call __exit__ if printing the banner fails.
+        self._current_experiment_token = _current_experiment.set(self)
         return self
 
     def __exit__(self, exc_type, exc_value, tb):
@@ -1222,10 +1215,16 @@ For more information about `run.Config` and `run.Partial`, please refer to https
 
                 self._wait_for_jobs(jobs=self.jobs)
         finally:
-            if self._live_progress:
-                self._live_progress.stop()
+            if self._current_experiment_token is not None:
+                _current_experiment.reset(self._current_experiment_token)
+                self._current_experiment_token = None
 
-            self._cleanup(tunnels=False)
+            try:
+                if self._live_progress:
+                    self._live_progress.stop()
+            finally:
+                self._cleanup(tunnels=False)
+
             if self._launched:
                 Path(os.path.join(self._exp_dir, self._DONE_FILE)).touch()
                 if self._enable_goodbye_message:
