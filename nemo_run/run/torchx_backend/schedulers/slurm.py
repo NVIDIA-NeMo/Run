@@ -332,9 +332,8 @@ class SlurmTunnelScheduler(SchedulerMixin, SlurmScheduler):  # type: ignore
 
         assert self.tunnel, "Tunnel is None."
         try:
-            p = self.tunnel.run(
-                f"sacct --parsable2 -j {app_id}",
-            )
+            # SACCT_FORMAT can omit columns needed to identify and aggregate components.
+            p = self.tunnel.run(f"sacct --parsable2 -j {app_id} --format=JobID,State,JobName")
         except Exception as e:
             count = self._consecutive_sacct_failures.get(app_id, 0) + 1
             self._consecutive_sacct_failures[app_id] = count

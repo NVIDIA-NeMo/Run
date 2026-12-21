@@ -217,6 +217,10 @@ def test_describe(slurm_scheduler):
         ]
 
         result = slurm_scheduler.describe("existing_id")
+        # A user's SACCT_FORMAT can omit any of the columns describe() needs.
+        slurm_scheduler.tunnel.run.assert_called_once_with(
+            "sacct --parsable2 -j existing_id --format=JobID,State,JobName"
+        )
         assert result is not None
         assert result.app_id == "existing_id"
         assert result.state == AppState.SUCCEEDED
