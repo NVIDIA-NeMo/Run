@@ -272,10 +272,16 @@ def test_dependency_placement(
     script = slurm_batch_request.materialize()
     assert f"#SBATCH --clusters={expected_cluster or clusters}\n" in script
     assert script.count("#SBATCH --clusters=") == 1
-    mocker.patch("nemo_run.run.torchx_backend.schedulers.slurm._save_job_dir")
+    save = mocker.patch("nemo_run.run.torchx_backend.schedulers.slurm._save_job_dir")
+    if ray:
+        # Another request may reuse this executor after the script was rendered.
+        slurm_executor.job_details.folder = "/other/request"
     with mock.patch.object(LocalTunnel, "run") as run:
-        run.return_value.stdout = "456"
+        run.return_value.stdout = "456;west"
         slurm_scheduler.schedule(AppDryRunInfo(slurm_batch_request, repr))
+    if ray:
+        assert save.call_args.args[0] == "456;west"
+        assert save.call_args.args[3] == os.path.join(slurm_executor.job_dir, "logs", "log*")
     args = run.call_args.args[0].split()
     assert f"--dependency=afterok:{parent.partition(';')[0]}" in args
     assert [a for a in args if a.startswith("--clusters=")] == (

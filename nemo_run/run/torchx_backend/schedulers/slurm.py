@@ -59,7 +59,12 @@ from nemo_run.config import (
     get_nemorun_home,
 )
 from nemo_run.core.execution.base import Executor
-from nemo_run.core.execution.slurm import SlurmBatchRequest, SlurmExecutor, SlurmJobDetails
+from nemo_run.core.execution.slurm import (
+    SlurmBatchRequest,
+    SlurmExecutor,
+    SlurmJobDetails,
+    _slurm_target,
+)
 from nemo_run.core.tunnel.client import LocalTunnel, PackagingJob, SSHTunnel, Tunnel
 from nemo_run.exceptions import PersistentSacctFailure
 from nemo_run.run import experiment as run_experiment
@@ -70,12 +75,6 @@ MAX_CONSECUTIVE_SACCT_FAILURES = 30
 
 log: logging.Logger = logging.getLogger(__name__)
 SLURM_JOB_DIRS = os.path.join(get_nemorun_home(), ".slurm_jobs")
-
-
-def _slurm_target(app_id: str) -> tuple[str, str]:
-    """Keep the full sbatch --parsable handle in TorchX, but target its cluster explicitly."""
-    job_id, _, cluster = app_id.partition(";")
-    return job_id, f" --clusters={shlex.quote(cluster)}" if cluster else ""
 
 
 class SlurmTunnelScheduler(SchedulerMixin, SlurmScheduler):  # type: ignore
@@ -266,12 +265,17 @@ class SlurmTunnelScheduler(SchedulerMixin, SlurmScheduler):  # type: ignore
             cmd.append(f"--dependency={slurm_executor.dependency_type}:{':'.join(slurm_deps)}")
             req.launch_cmd = cmd
 
+        # Resolve the log pattern before sbatch so a missing folder cannot strand a job.
+        ls_term = req.ls_term if isinstance(req, SlurmRayRequest) else None
+        if ls_term is None:
+            ls_term = slurm_executor.job_details.ls_term
+
         # Run sbatch script
         req.launch_cmd += [dst_path]
         job_id = self.tunnel.run(" ".join(req.launch_cmd)).stdout.strip()
 
         # Save metadata
-        _save_job_dir(job_id, job_dir, tunnel, slurm_executor.job_details.ls_term)
+        _save_job_dir(job_id, job_dir, tunnel, ls_term)
 
         if slurm_executor.poll_estimated_start_time:
             # Stop any existing polling thread for this job_id (retry scenario)

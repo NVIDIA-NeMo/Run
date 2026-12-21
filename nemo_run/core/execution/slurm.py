@@ -54,6 +54,12 @@ from nemo_run.devspace.base import DevSpace
 logger = logging.getLogger(__name__)
 
 
+def _slurm_target(app_id: int | str) -> tuple[str, str]:
+    """Split sbatch --parsable output into an allocation ID and an optional CLI argument."""
+    job_id, _, cluster = str(app_id).partition(";")
+    return job_id, f" --clusters={shlex.quote(cluster)}" if cluster else ""
+
+
 class NoQuote(str):
     """Marker for strings that must bypass shell quoting."""
 
