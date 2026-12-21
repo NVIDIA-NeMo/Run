@@ -54,6 +54,12 @@ from nemo_run.devspace.base import DevSpace
 logger = logging.getLogger(__name__)
 
 
+def _slurm_target(app_id: int | str) -> tuple[str, str]:
+    """Split sbatch --parsable output into an allocation ID and an optional CLI argument."""
+    job_id, _, cluster = str(app_id).partition(";")
+    return job_id, f" --clusters={shlex.quote(cluster)}" if cluster else ""
+
+
 class NoQuote(str):
     """Marker for strings that must bypass shell quoting."""
 
@@ -701,22 +707,40 @@ class SlurmExecutor(Executor):
             )
         )
 
-    def parse_deps(self) -> list[str]:
-        """
-        Helper function to parse a list of TorchX app handles
-        and return a list of Slurm Job IDs to use as dependencies.
-        """
-        deps = []
+    def _dependency_targets(self) -> list[tuple[str, str]]:
+        targets = []
         for dep in self.dependencies:
-            # Parse torchx app handle to get slurm job id
-            _, _, path_str = dep.partition("://")
+            # TorchX handles are backend://session/job_id[;cluster][/role/replica].
+            handle = dep.partition("://")[2].split("/")[1]
+            job_id, _, cluster = handle.partition(";")
+            targets.append((job_id, cluster))
+        return targets
 
-            # path is of the form ["", "app_id", "master", "0"]
-            path = path_str.split("/")
-            job_id = path[1]
-            deps.append(job_id)
+    def parse_deps(self) -> list[str]:
+        """Return the numeric job IDs used in sbatch --dependency."""
+        return [job_id for job_id, _ in self._dependency_targets()]
 
-        return deps
+    def dependency_cluster(self) -> Optional[str]:
+        """Return the cluster required to resolve local Slurm job IDs."""
+        # Slurm reserves the low 26 bits for local IDs. Federated IDs include
+        # the origin cluster in the high bits and can be used across clusters.
+        # https://slurm.schedmd.com/federation.html
+        clusters = {
+            cluster
+            for job_id, cluster in self._dependency_targets()
+            if job_id.isdecimal() and int(job_id) < (1 << 26)
+        }
+        # A bare local ID has no known cluster. Only bare IDs keep the default.
+        if not any(clusters):
+            return None
+        if len(clusters) > 1:
+            raise ValueError("Local Slurm dependencies must resolve to the same cluster.")
+
+        cluster = clusters.pop()
+        allowed = (self.additional_parameters or {}).get("clusters")
+        if allowed and allowed != "all" and cluster not in allowed.split(","):
+            raise ValueError(f"Dependency cluster {cluster!r} is outside --clusters={allowed}.")
+        return cluster
 
     def nnodes(self) -> int:
         return self.nodes if isinstance(self.nodes, int) else self.nodes[0]
@@ -894,6 +918,8 @@ class SlurmBatchRequest:
 
         if self.executor.additional_parameters is not None:
             parameters.update(self.executor.additional_parameters)
+        if cluster := self.executor.dependency_cluster():
+            parameters["clusters"] = cluster
 
         # now create
         sbatch_cmd = " ".join([shlex.quote(arg) for arg in self.launch_cmd])

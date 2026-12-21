@@ -66,6 +66,44 @@ class TestSlurmRayCluster:
         """Create a SlurmRayCluster instance."""
         return SlurmRayCluster(name="test-cluster", executor=basic_executor)
 
+    def test_qualified_cluster_status_and_delete(self, cluster, mock_tunnel):
+        cluster.cluster_map[cluster.name] = "314;west"
+
+        states = iter(["PENDING", ""])
+
+        def reply(command, **kwargs):
+            if command.startswith("squeue -n"):
+                # A same-named job also exists on the default cluster.
+                return Mock(stdout="314", return_code=0)
+            state = next(states) if command.endswith("-o %T") else ""
+            return Mock(stdout=state, return_code=0)
+
+        mock_tunnel.run.side_effect = reply
+        assert cluster.delete(wait=True)
+        assert [c.args[0] for c in mock_tunnel.run.call_args_list] == [
+            "squeue --clusters=west -j 314 -h -o %T",
+            "scancel --clusters=west 314",
+            "squeue --clusters=west -j 314 -h -o %T",
+        ]
+
+    def test_qualified_cluster_accounting(self, cluster, mock_tunnel, caplog):
+        cluster.cluster_map[cluster.name] = "314;west"
+
+        def reply(command, **kwargs):
+            if command.startswith("sacct "):
+                return Mock(stdout="COMPLETED", return_code=0)
+            return Mock(stdout="", return_code=0)
+
+        mock_tunnel.run.side_effect = reply
+        with caplog.at_level("INFO"):
+            status = cluster.status(display=True)
+        assert status["job_id"] == "314;west"
+        assert status["state"] == "COMPLETED"
+        assert mock_tunnel.run.call_args.args[0] == (
+            "sacct --clusters=west -j 314 --format=State --noheader --parsable2"
+        )
+        assert "scancel --clusters=west 314" in caplog.text
+
     def test_cluster_initialization(self, cluster):
         """Test cluster initialization."""
         assert cluster.name == "test-cluster"
@@ -544,6 +582,13 @@ class TestSlurmRayJob:
         assert job.executor.account == "test_account"
         assert job.cluster_dir == "/tmp/test_jobs/test-job"
         assert job.job_id is None
+
+    def test_qualified_job_logs_and_stop(self, job, mock_tunnel):
+        job.job_id = "314;east"
+        job.logs(follow=True)
+        assert "while squeue --clusters=east -j 314 -h " in mock_tunnel.run.call_args.args[0]
+        job.stop(wait=False)
+        mock_tunnel.run.assert_called_with("scancel --clusters=east 314")
 
     def test_logs_path(self, job):
         """Test logs path construction."""

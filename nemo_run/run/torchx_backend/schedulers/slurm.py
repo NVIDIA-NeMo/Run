@@ -22,6 +22,7 @@ import csv
 import json
 import logging
 import os
+import shlex
 import threading
 import time
 from dataclasses import asdict
@@ -58,7 +59,12 @@ from nemo_run.config import (
     get_nemorun_home,
 )
 from nemo_run.core.execution.base import Executor
-from nemo_run.core.execution.slurm import SlurmBatchRequest, SlurmExecutor, SlurmJobDetails
+from nemo_run.core.execution.slurm import (
+    SlurmBatchRequest,
+    SlurmExecutor,
+    SlurmJobDetails,
+    _slurm_target,
+)
 from nemo_run.core.tunnel.client import LocalTunnel, PackagingJob, SSHTunnel, Tunnel
 from nemo_run.exceptions import PersistentSacctFailure
 from nemo_run.run import experiment as run_experiment
@@ -69,6 +75,12 @@ MAX_CONSECUTIVE_SACCT_FAILURES = 30
 
 log: logging.Logger = logging.getLogger(__name__)
 SLURM_JOB_DIRS = os.path.join(get_nemorun_home(), ".slurm_jobs")
+
+
+def _slurm_login(tunnel: Tunnel) -> tuple[str, int | None] | None:
+    # Tunnel.key identifies user@host. Different SSH ports can lead to
+    # different clusters, while the job directory varies per experiment.
+    return (tunnel.key, tunnel.port) if isinstance(tunnel, SSHTunnel) else None
 
 
 class SlurmTunnelScheduler(SchedulerMixin, SlurmScheduler):  # type: ignore
@@ -201,11 +213,13 @@ class SlurmTunnelScheduler(SchedulerMixin, SlurmScheduler):  # type: ignore
     def _poll_job_start_time(
         self, job_id: str, tunnel: Tunnel, stop_event: threading.Event
     ) -> None:
+        allocation_id, cluster_arg = _slurm_target(job_id)
         attempt = 0
         while not stop_event.is_set():
             try:
                 result = tunnel.run(
-                    f"squeue --start --noheader -j {job_id} -o '%i|%S|%T'",
+                    f"squeue --start --noheader{cluster_arg} "
+                    f"-j {shlex.quote(allocation_id)} -o '%i|%S|%T'",
                     warn=True,
                     hide=True,
                 )
@@ -252,15 +266,22 @@ class SlurmTunnelScheduler(SchedulerMixin, SlurmScheduler):  # type: ignore
         if slurm_executor.dependencies:
             cmd = ["sbatch", "--requeue", "--parsable"]
             slurm_deps = slurm_executor.parse_deps()
+            if cluster := slurm_executor.dependency_cluster():
+                cmd.append(shlex.quote(f"--clusters={cluster}"))
             cmd.append(f"--dependency={slurm_executor.dependency_type}:{':'.join(slurm_deps)}")
             req.launch_cmd = cmd
+
+        # Resolve the log pattern before sbatch so a missing folder cannot strand a job.
+        ls_term = req.ls_term if isinstance(req, SlurmRayRequest) else None
+        if ls_term is None:
+            ls_term = slurm_executor.job_details.ls_term
 
         # Run sbatch script
         req.launch_cmd += [dst_path]
         job_id = self.tunnel.run(" ".join(req.launch_cmd)).stdout.strip()
 
         # Save metadata
-        _save_job_dir(job_id, job_dir, tunnel, slurm_executor.job_details.ls_term)
+        _save_job_dir(job_id, job_dir, tunnel, ls_term)
 
         if slurm_executor.poll_estimated_start_time:
             # Stop any existing polling thread for this job_id (retry scenario)
@@ -290,7 +311,8 @@ class SlurmTunnelScheduler(SchedulerMixin, SlurmScheduler):  # type: ignore
             return None
 
         assert self.tunnel, "Tunnel is None."
-        self.tunnel.run(f"scancel {app_id}", hide=False)
+        job_id, cluster_arg = _slurm_target(app_id)
+        self.tunnel.run(f"scancel{cluster_arg} {shlex.quote(job_id)}", hide=False)
 
         if app_id in self._start_time_stop_events:
             self._start_time_stop_events.pop(app_id).set()
@@ -309,9 +331,10 @@ class SlurmTunnelScheduler(SchedulerMixin, SlurmScheduler):  # type: ignore
             return None
 
         assert self.tunnel, "Tunnel is None."
+        allocation_id, cluster_arg = _slurm_target(app_id)
         try:
             p = self.tunnel.run(
-                f"sacct --parsable2 -j {app_id}",
+                f"sacct --parsable2{cluster_arg} -j {shlex.quote(allocation_id)}",
             )
         except Exception as e:
             count = self._consecutive_sacct_failures.get(app_id, 0) + 1
@@ -339,7 +362,7 @@ class SlurmTunnelScheduler(SchedulerMixin, SlurmScheduler):  # type: ignore
         app_state = AppState.UNKNOWN
         for i, row in enumerate(reader):
             job_id, *parts = row["JobID"].split("+")
-            if job_id != app_id:
+            if job_id != allocation_id:
                 continue
             if len(parts) > 0 and "." in parts[0]:
                 # we only care about the worker not the child jobs
@@ -383,11 +406,40 @@ class SlurmTunnelScheduler(SchedulerMixin, SlurmScheduler):  # type: ignore
         # Starttime will be modified when listing jobs by timeframe is supported
         assert self.tunnel, "Tunnel is None."
         p = self.tunnel.run("sacct --json -S1970-01-01-00:00:01")
-        output_json = json.loads(p.stdout.strip())
-        return [
-            ListAppResponse(app_id=str(job["job_id"]), state=SLURM_STATES[job["state"]["current"]])
-            for job in output_json["jobs"]
-        ]
+        jobs = json.loads(p.stdout.strip())["jobs"]
+        clusters = {job["cluster"] for job in jobs if job.get("cluster")}
+        # A default single-cluster sbatch can return a bare ID even when
+        # accounting reports a cluster. Preserve the registered handle.
+        qualify_all = len(clusters) > 1
+        registered = {}
+        if len(clusters) == 1:
+            try:
+                registered = _get_job_dirs(retries=1)
+            except OSError as e:
+                # Keep listing available without risking a different bare job.
+                log.warning("Could not read job dirs, keeping Slurm cluster names: %s", e)
+                qualify_all = True
+        apps = []
+        for job in jobs:
+            app_id = str(job["job_id"])
+            if cluster := job.get("cluster"):
+                qualified = f"{app_id};{cluster}"
+                # A bare registry entry on another login would redirect
+                # describe() and cancellation to an unrelated allocation.
+                bare = registered.get(app_id)
+                if (
+                    qualify_all
+                    or qualified in registered
+                    or (bare is not None and _slurm_login(bare[1]) != _slurm_login(self.tunnel))
+                ):
+                    app_id = qualified
+            current = job["state"]["current"]
+            if isinstance(current, list):
+                current = current[0] if current else None
+            apps.append(
+                ListAppResponse(app_id=app_id, state=SLURM_STATES.get(current, AppState.UNKNOWN))
+            )
+        return apps
 
     def log_iter(
         self,
@@ -412,7 +464,8 @@ class SlurmTunnelScheduler(SchedulerMixin, SlurmScheduler):  # type: ignore
             self._initialize_tunnel(tunnel_cfg)
 
             local_paths = SlurmJobDetails(folder=local_dir, job_name=role_name)
-            local_file = str(local_paths.stdout).replace("%j", app_id)
+            job_id, _ = _slurm_target(app_id)
+            local_file = str(local_paths.stdout).replace("%j", job_id)
 
             iterator = TunnelLogIterator(
                 app_id,
@@ -471,6 +524,7 @@ class TunnelLogIterator(LogIterator):
 
         if self._scheduler.tunnel:
             try:
+                job_id, _ = _slurm_target(self._app_id)
                 for _ in range(5):
                     extension = os.path.splitext(self._log_file)[1]
                     ls_term = (
@@ -478,7 +532,7 @@ class TunnelLogIterator(LogIterator):
                         if self._ls_term
                         else os.path.join(self._remote_dir, f"log*{extension}")
                     )
-                    ls_term = ls_term.replace("%j", self._app_id)
+                    ls_term = ls_term.replace("%j", job_id)
                     ls_output = self._scheduler.tunnel.run(
                         f"ls -1 {ls_term} 2> /dev/null",
                         warn=True,

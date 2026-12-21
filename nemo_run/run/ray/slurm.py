@@ -25,12 +25,12 @@ import tempfile
 import threading
 import time
 import warnings
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Optional, TypeAlias
 
 from nemo_run.config import RUNDIR_NAME, RUNDIR_SPECIAL_NAME
-from nemo_run.core.execution.slurm import SlurmExecutor, _as_sbatch_flag
+from nemo_run.core.execution.slurm import SlurmExecutor, _as_sbatch_flag, _slurm_target
 from nemo_run.core.execution.utils import fill_template
 from nemo_run.core.packaging.git import GitArchivePackager
 from nemo_run.core.tunnel.client import SSHTunnel
@@ -59,8 +59,9 @@ def cancel_slurm_job(
     executor.tunnel.connect()
     logger.info(f"Cancelling Slurm job {job_id} for '{name}'")
 
+    allocation, cluster_arg = _slurm_target(job_id)
     try:
-        executor.tunnel.run(f"scancel {job_id}")
+        executor.tunnel.run(f"scancel{cluster_arg} {shlex.quote(allocation)}")
     except Exception as e:
         logger.error(f"Failed to cancel job {job_id} for '{name}': {e}")
         return False
@@ -70,7 +71,9 @@ def cancel_slurm_job(
 
     start_ts = time.time()
     while time.time() - start_ts < timeout:
-        res = executor.tunnel.run(f"squeue -j {job_id} -h -o %T", warn=True)
+        res = executor.tunnel.run(
+            f"squeue{cluster_arg} -j {shlex.quote(allocation)} -h -o %T", warn=True
+        )
         state = res.stdout.strip()
 
         if not state:
@@ -119,6 +122,7 @@ class SlurmRayRequest:
     nemo_run_dir: Optional[str] = None
     command_groups: Optional[list[list[str]]] = None
     launch_cmd: list[str]
+    ls_term: str | None = field(default=None, init=False, repr=False, compare=False)
 
     @staticmethod
     def get_job_name(executor: SlurmExecutor, name: str) -> str:
@@ -158,6 +162,8 @@ class SlurmRayRequest:
         if not job_details.folder:
             job_details.folder = os.path.join(slurm_job_dir, "logs")
 
+        # Save the pattern for this script even if another request reuses the executor.
+        self.ls_term = job_details.ls_term
         logs_dir: str = job_details.folder  # Single source of truth for log-dir inside this SBATCH
 
         parameters["job_name"] = job_details.job_name
@@ -173,6 +179,8 @@ class SlurmRayRequest:
 
         if self.executor.additional_parameters is not None:
             parameters.update(self.executor.additional_parameters)
+        if cluster := self.executor.dependency_cluster():
+            parameters["clusters"] = cluster
 
         sbatch_flags = []
         if self.executor.heterogeneous:
@@ -442,6 +450,12 @@ class SlurmRayCluster:
     ) -> dict[str, str | bool | None]:
         name = self.name
         executor = self.executor
+        # A local name lookup cannot recover the cluster selected by sbatch.
+        recorded = self.cluster_map.get(name)
+        if recorded and ";" in recorded:
+            executor.tunnel.connect()
+            return self._job_status(recorded)
+
         logger.debug(f"Getting Ray cluster status for '{name}'")
         executor.tunnel.connect()
 
@@ -467,13 +481,17 @@ class SlurmRayCluster:
         # Store job_id in cluster_map for future reference
         self.cluster_map[name] = str(job_id)
 
-        # Check job status
-        cmd = f"squeue -j {job_id} -h -o %T"
+        return self._job_status(str(job_id))
+
+    def _job_status(self, job_id: str) -> dict[str, str | bool | None]:
+        executor = self.executor
+        allocation, cluster_arg = _slurm_target(job_id)
+        cmd = f"squeue{cluster_arg} -j {shlex.quote(allocation)} -h -o %T"
         result = executor.tunnel.run(cmd, warn=True)
 
         if result.return_code != 0 or not result.stdout.strip():
             # Job not found in squeue, check sacct
-            cmd = f"sacct -j {job_id} --format=State --noheader --parsable2"
+            cmd = f"sacct{cluster_arg} -j {shlex.quote(allocation)} --format=State --noheader --parsable2"
             result = executor.tunnel.run(cmd)
             status = result.stdout.strip().split("\n")[0] if result.stdout.strip() else "UNKNOWN"
 
@@ -484,7 +502,7 @@ class SlurmRayCluster:
         # When running, also check if ray is actually ready
         ray_ready = False
         if status == "RUNNING":
-            ray_cluster_info = self._get_ray_cluster_info(name, executor)
+            ray_cluster_info = self._get_ray_cluster_info(self.name, executor)
             if ray_cluster_info:
                 ray_ready = True
 
@@ -509,6 +527,7 @@ class SlurmRayCluster:
         """
         status_dict = self._status()
         if display:
+            allocation, cluster_arg = _slurm_target(str(status_dict.get("job_id")))
             cluster_dir = os.path.join(self.executor.tunnel.job_dir, self.name)
             logs_dir = os.path.join(cluster_dir, "logs")
             logger.info(
@@ -529,10 +548,10 @@ Useful Commands
 ---------------
 
 • Check status:
-  squeue -j {status_dict.get("job_id")}
+  squeue{cluster_arg} -j {shlex.quote(allocation)}
 
 • Cancel job:
-  scancel {status_dict.get("job_id")}
+  scancel{cluster_arg} {shlex.quote(allocation)}
 
 • View logs:
   tail -f {logs_dir}/ray-*.log
@@ -1163,13 +1182,15 @@ class SlurmRayJob:
             # job disappears from `squeue`. When it is gone, we kill the
             # background tail which makes the whole SSH command exit
             # gracefully so our local call returns without manual Ctrl+C.
-            cmd = (
-                "bash -c '"
-                f'tail -n {lines} -F "{log_path}" & '
+            allocation, cluster_arg = _slurm_target(self.job_id)
+            follow_cmd = (
+                f"tail -n {lines} -F {shlex.quote(log_path)} & "
                 "TAIL_PID=$!; "
-                f"while squeue -j {self.job_id} -h | grep -q .; do sleep 5; done; "
-                "kill $TAIL_PID; wait $TAIL_PID'"
+                f"while squeue{cluster_arg} -j {shlex.quote(allocation)} -h | grep -q .; "
+                "do sleep 5; done; "
+                "kill $TAIL_PID; wait $TAIL_PID"
             )
+            cmd = f"bash -c {shlex.quote(follow_cmd)}"
         else:
             cmd = f"tail -n {lines} {log_path}"
 
@@ -1213,6 +1234,7 @@ class SlurmRayJob:
         sbatch_script = os.path.join(self.cluster_dir, "ray.sub")
         logs_dir = os.path.join(self.cluster_dir, "logs")
         if display:
+            allocation, cluster_arg = _slurm_target(str(self.job_id))
             logger.info(
                 f"""
 Ray Job Status (Slurm)
@@ -1230,10 +1252,10 @@ Useful Commands (to be run on the login node of the Slurm cluster)
 ------------------------------------------------------------------
 
 • Check status:
-  squeue -j {self.job_id}
+  squeue{cluster_arg} -j {shlex.quote(allocation)}
 
 • Cancel job:
-  scancel {self.job_id}
+  scancel{cluster_arg} {shlex.quote(allocation)}
 
 • View logs:
   tail -f {self._logs_path()}

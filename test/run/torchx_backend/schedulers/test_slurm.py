@@ -26,7 +26,7 @@ from torchx.schedulers.api import AppDryRunInfo
 from torchx.specs import AppDef, AppState, Role
 
 from nemo_run.core.execution.slurm import SlurmBatchRequest, SlurmExecutor
-from nemo_run.core.tunnel.client import LocalTunnel
+from nemo_run.core.tunnel.client import LocalTunnel, SSHTunnel
 from nemo_run.exceptions import PersistentSacctFailure
 from nemo_run.run.torchx_backend.schedulers.slurm import (
     MAX_CONSECUTIVE_SACCT_FAILURES,
@@ -159,6 +159,213 @@ def test_schedule(slurm_scheduler, slurm_executor):
         assert result == "12345"
         # Verify the run was called with the expected arguments
         mock_tunnel.run.assert_called_once()
+
+
+@pytest.fixture
+def slurm_batch_request(slurm_executor):
+    slurm_executor.experiment_id = "demo"
+    slurm_executor.poll_estimated_start_time = False
+    return SlurmBatchRequest(
+        launch_cmd=["sbatch", "--parsable"],
+        jobs=["train"],
+        command_groups=[["echo", "train"]],
+        executor=slurm_executor,
+        max_retries=0,
+        extra_env={},
+    )
+
+
+def test_cluster_qualified_handle(
+    slurm_scheduler, slurm_executor, slurm_batch_request, tmp_path, mocker
+):
+    """The handle from sbatch --parsable includes the selected cluster."""
+    mocker.patch(
+        "nemo_run.run.torchx_backend.schedulers.slurm.SLURM_JOB_DIRS", str(tmp_path / "jobs")
+    )
+    slurm_executor.job_details.folder = str(tmp_path)
+
+    with mock.patch.object(LocalTunnel, "run") as run:
+        run.return_value.stdout = "12345;gpu-west\n"
+        app_id = slurm_scheduler.schedule(AppDryRunInfo(slurm_batch_request, repr))
+        assert app_id == "12345;gpu-west"
+        assert app_id in _get_job_dirs()
+
+        run.return_value.stdout = "JobID|State|JobName\n12345|RUNNING|train.worker\n"
+        response = slurm_scheduler.describe(app_id)
+        assert response.app_id == app_id
+        assert response.state == AppState.RUNNING
+        assert run.call_args.args[0].startswith("sacct --parsable2 --clusters=gpu-west -j 12345")
+
+        run.return_value.stdout = "12345|2026-01-01T10:00:00|RUNNING"
+        run.return_value.return_code = 0
+        slurm_scheduler._poll_job_start_time(app_id, slurm_executor.tunnel, threading.Event())
+        assert run.call_args.args[0] == (
+            "squeue --start --noheader --clusters=gpu-west -j 12345 -o '%i|%S|%T'"
+        )
+
+        slurm_scheduler._cancel_existing(app_id)
+        run.assert_called_with("scancel --clusters=gpu-west 12345", hide=False)
+
+
+@pytest.mark.parametrize("clusters", [["west"], ["east", "west"]])
+@pytest.mark.parametrize("state", ["RUNNING", ["RUNNING"]])
+def test_list_preserves_registered_cluster(slurm_scheduler, tmp_path, mocker, clusters, state):
+    """A listed handle must still select the job returned by sbatch."""
+    tunnel = LocalTunnel(job_dir=str(tmp_path))
+    slurm_scheduler.tunnel = tunnel
+    jobs = {"314": (str(tmp_path), tunnel, "log-*"), "314;west": (str(tmp_path), tunnel, "log-*")}
+    mocker.patch("nemo_run.run.torchx_backend.schedulers.slurm._get_job_dirs", return_value=jobs)
+    rows = [{"job_id": 314, "cluster": c, "state": {"current": state}} for c in clusters]
+    with mock.patch.object(LocalTunnel, "run") as run:
+        run.return_value.stdout = json.dumps({"jobs": rows})
+        apps = slurm_scheduler.list()
+        assert [app.app_id for app in apps] == [f"314;{c}" for c in clusters]
+        assert apps[-1].state == AppState.RUNNING
+        slurm_scheduler._cancel_existing(apps[-1].app_id)
+        run.assert_called_with("scancel --clusters=west 314", hide=False)
+
+
+def test_list_single_cluster_preserves_bare_registration(slurm_scheduler, tmp_path, mocker):
+    tunnel = LocalTunnel(job_dir=str(tmp_path))
+    slurm_scheduler.tunnel = tunnel
+    registry = mocker.patch(
+        "nemo_run.run.torchx_backend.schedulers.slurm._get_job_dirs",
+        return_value={"314": (str(tmp_path), tunnel, "log-*")},
+    )
+    job = {"job_id": 314, "cluster": "west", "state": {"current": "RUNNING"}}
+    with mock.patch.object(LocalTunnel, "run") as run:
+        run.return_value.stdout = json.dumps({"jobs": [job]})
+        assert slurm_scheduler.list()[0].app_id == "314"
+        registry.side_effect = OSError("registry unavailable")
+        assert slurm_scheduler.list()[0].app_id == "314;west"
+
+
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [
+        ({"host": "east"}, "314;west"),
+        ({"user": "other"}, "314;west"),
+        ({"port": 2222}, "314;west"),
+        ({}, "314"),
+    ],
+)
+def test_list_bare_id_is_local_to_login(slurm_scheduler, tmp_path, mocker, target, expected):
+    login = {"host": "west", "user": "alice"}
+    slurm_scheduler.tunnel = SSHTunnel(job_dir=str(tmp_path), **login)
+    saved = SSHTunnel(job_dir=str(tmp_path / "old"), **(login | target))
+    mocker.patch(
+        "nemo_run.run.torchx_backend.schedulers.slurm._get_job_dirs",
+        return_value={"314": (saved.job_dir, saved, "log-*")},
+    )
+    job = {"job_id": 314, "cluster": "west", "state": {"current": "RUNNING"}}
+    with mock.patch.object(SSHTunnel, "run") as run:
+        run.return_value.stdout = json.dumps({"jobs": [job]})
+        app = slurm_scheduler.list()[0]
+        assert app.app_id == expected
+        slurm_scheduler._cancel_existing(app.app_id)
+        if expected == "314":
+            run.assert_called_with("scancel 314", hide=False)
+        else:
+            # The only registration belongs to an unrelated job.
+            run.assert_called_once()
+
+
+def test_cluster_qualified_log_path(slurm_scheduler, slurm_executor, mocker):
+    app_id = "12345;gpu-west"
+    mocker.patch(
+        "nemo_run.run.torchx_backend.schedulers.slurm._get_job_dirs",
+        return_value={app_id: ("/jobs/train", slurm_executor.tunnel, "log-*_%j.out")},
+    )
+    iterator = mocker.patch("nemo_run.run.torchx_backend.schedulers.slurm.TunnelLogIterator")
+    slurm_scheduler.log_iter(app_id, "train")
+    assert iterator.call_args.args[:2] == (app_id, "/jobs/train/sbatch_train_12345.out")
+
+    # The remote glob also expands %j, while status needs the complete handle.
+    scheduler = mock.Mock()
+    scheduler.describe.return_value = mock.Mock(state=AppState.SUCCEEDED)
+    scheduler.tunnel.run.return_value.stdout = "log-train_12345.out"
+    logs = TunnelLogIterator(app_id, "out", "/jobs", scheduler, ls_term="log-*_%j.out")
+    logs._check_finished()
+    scheduler.describe.assert_called_once_with(app_id)
+    scheduler.tunnel.run.assert_called_once_with("ls -1 log-*_12345.out 2> /dev/null", warn=True)
+
+
+def test_cluster_qualified_dependency(slurm_executor):
+    slurm_executor.dependencies = [
+        "slurm_tunnel://run/12345;gpu-west",
+        "slurm_tunnel://run/456;gpu-west",
+    ]
+    assert slurm_executor.parse_deps() == ["12345", "456"]
+
+
+@pytest.mark.parametrize(
+    "parent,clusters,expected_cluster",
+    [
+        ("314;west", "east,west", "west"),
+        ("314;west", None, "west"),
+        ("67108863;west", "all", "west"),
+        ("67108865;west", "east,west", None),  # Federated job ID
+        ("314", "east,west", None),
+    ],
+)
+@pytest.mark.parametrize("ray", [False, True])
+def test_dependency_placement(
+    slurm_scheduler,
+    slurm_executor,
+    slurm_batch_request,
+    mocker,
+    parent,
+    clusters,
+    expected_cluster,
+    ray,
+):
+    slurm_executor.dependencies = [f"slurm_tunnel://demo/{parent}"]
+    options = {"clusters": clusters} if clusters else {}
+    slurm_executor.additional_parameters = options.copy()
+    if ray:
+        from nemo_run.run.ray.slurm import SlurmRayRequest
+
+        slurm_batch_request = SlurmRayRequest(
+            name="train",
+            cluster_dir=slurm_executor.job_dir,
+            template_name="ray.sub.j2",
+            executor=slurm_executor,
+            launch_cmd=["sbatch", "--parsable"],
+        )
+    script = slurm_batch_request.materialize()
+    assert f"#SBATCH --clusters={expected_cluster or clusters}\n" in script
+    assert script.count("#SBATCH --clusters=") == 1
+    save = mocker.patch("nemo_run.run.torchx_backend.schedulers.slurm._save_job_dir")
+    if ray:
+        # Another request may reuse this executor after the script was rendered.
+        slurm_executor.job_details.folder = "/other/request"
+    with mock.patch.object(LocalTunnel, "run") as run:
+        run.return_value.stdout = "456;west"
+        slurm_scheduler.schedule(AppDryRunInfo(slurm_batch_request, repr))
+    if ray:
+        assert save.call_args.args[0] == "456;west"
+        assert save.call_args.args[3] == os.path.join(slurm_executor.job_dir, "logs", "log*")
+    args = run.call_args.args[0].split()
+    assert f"--dependency=afterok:{parent.partition(';')[0]}" in args
+    assert [a for a in args if a.startswith("--clusters=")] == (
+        [f"--clusters={expected_cluster}"] if expected_cluster else []
+    )
+    assert slurm_executor.additional_parameters == options
+
+
+@pytest.mark.parametrize(
+    "parents,clusters",
+    [
+        (["314;west", "314;east"], "west,east"),
+        (["314;west", "315"], "west,east"),
+        (["314;west"], "east"),
+    ],
+)
+def test_conflicting_dependency_clusters(slurm_executor, slurm_batch_request, parents, clusters):
+    slurm_executor.dependencies = [f"slurm_tunnel://demo/{parent}" for parent in parents]
+    slurm_executor.additional_parameters = {"clusters": clusters}
+    with pytest.raises(ValueError, match="cluster"):
+        slurm_batch_request.materialize()
 
 
 def test_cancel_existing(slurm_scheduler):

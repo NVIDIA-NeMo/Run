@@ -155,6 +155,14 @@ with run.Experiment("pipeline") as exp:
 
 `dependency_type` options: `"afterok"` (default), `"afterany"`, `"afternotok"`. See the [Slurm documentation](https://slurm.schedmd.com/sbatch.html#OPT_dependency) for the full list.
 
+When Slurm returns a local job ID with a cluster name (for example, `314;west`),
+NeMo Run submits dependent jobs to that cluster. If you specify
+`additional_parameters={"clusters": "east,west"}`, the parent cluster must be
+among the allowed choices. A local ID can refer to different jobs on different
+clusters, so NeMo Run rejects conflicting local clusters or a mix of named and
+unspecified local clusters before submission. [Federated job IDs](https://slurm.schedmd.com/federation.html)
+are unique across the federation and do not restrict placement.
+
 ### Torchrun launcher
 
 ```python
