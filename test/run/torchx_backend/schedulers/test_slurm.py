@@ -23,6 +23,7 @@ from unittest import mock
 
 import pytest
 from torchx.schedulers.api import AppDryRunInfo
+from torchx.schedulers.slurm_scheduler import SLURM_STATES
 from torchx.specs import AppDef, AppState, Role
 
 from nemo_run.core.execution.slurm import SlurmBatchRequest, SlurmExecutor
@@ -216,11 +217,108 @@ def test_describe(slurm_scheduler):
         ]
 
         result = slurm_scheduler.describe("existing_id")
+        # A user's SACCT_FORMAT can omit any of the columns describe() needs.
+        slurm_scheduler.tunnel.run.assert_called_once_with(
+            "sacct --parsable2 -j existing_id --format=JobID,State,JobName --array"
+        )
         assert result is not None
         assert result.app_id == "existing_id"
         assert result.state == AppState.SUCCEEDED
         assert len(result.roles) == 1
         assert result.roles[0].name == "test_role"
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "expected", "message"),
+    [
+        ("RUNNING", "COMPLETED", AppState.RUNNING, "RUNNING"),
+        ("PENDING", "COMPLETED", AppState.PENDING, "PENDING"),
+        ("FAILED", "RUNNING", AppState.RUNNING, "RUNNING"),
+        ("COMPLETING", "COMPLETED", AppState.UNKNOWN, "COMPLETING"),
+        ("OUT_OF_MEMORY", "COMPLETED", AppState.FAILED, "OUT_OF_MEMORY"),
+        ("FAILED", "CANCELLED", AppState.FAILED, "FAILED"),
+        ("OUT_OF_MEMORY", "TIMEOUT", AppState.FAILED, "OUT_OF_MEMORY"),
+        ("CANCELLED by 1000", "COMPLETED", AppState.CANCELLED, "CANCELLED by 1000"),
+        ("COMPLETED", "COMPLETED", AppState.SUCCEEDED, "COMPLETED"),
+    ],
+)
+def test_describe_heterogeneous_job(slurm_scheduler, mocker, first, second, expected, message):
+    tunnel = LocalTunnel(job_dir="/path/to/tunnel")
+    run = mocker.patch.object(LocalTunnel, "run")
+    mocker.patch(
+        "nemo_run.run.torchx_backend.schedulers.slurm._get_job_dirs",
+        return_value={"12345": ("/path/to/job", tunnel, "log*")},
+    )
+    rows = [f"12345+0|{first}|run.trainer", f"12345+1|{second}|run.server"]
+    for components in (rows, rows[::-1]):
+        run.return_value.stdout = "\n".join(
+            ["JobID|State|JobName", *components, "12345+0.batch|FAILED|batch", "999|FAILED|other"]
+        )
+        result = slurm_scheduler.describe("12345")
+        assert result.state == expected
+        assert result.msg == message
+        assert {role.role: role.replicas[0].state for role in result.roles_statuses} == {
+            "trainer": SLURM_STATES.get(first.split()[0], AppState.UNKNOWN),
+            "server": SLURM_STATES[second.split()[0]],
+        }
+
+
+@pytest.mark.parametrize(
+    "last, expected",
+    [
+        ("PENDING", AppState.PENDING),
+        ("OUT_OF_MEMORY", AppState.FAILED),
+        ("COMPLETED", AppState.SUCCEEDED),
+    ],
+)
+def test_describe_array_tasks(slurm_scheduler, mocker, last, expected):
+    tunnel = LocalTunnel(job_dir="/path/to/tunnel")
+    run = mocker.patch.object(LocalTunnel, "run")
+    mocker.patch(
+        "nemo_run.run.torchx_backend.schedulers.slurm._get_job_dirs",
+        return_value={"12345": ("/path/to/job", tunnel, "log*")},
+    )
+    run.return_value.stdout = (
+        "JobID|State|JobName\n"
+        f"12345_10|{last}|run.train\n"
+        "12345_2|COMPLETED|run.train\n"
+        "12345_10.batch|FAILED|batch\n"
+        "123456_1|RUNNING|other"
+    )
+    result = slurm_scheduler.describe("12345")
+    assert result.state == expected
+    assert result.msg == last
+    assert [(r.id, r.state) for r in result.roles_statuses[0].replicas] == [
+        (0, AppState.SUCCEEDED),
+        (1, expected),
+    ]
+    # Without --array, sacct may collapse queued tasks into a single 12345_[2,10] row.
+    assert "--array" in run.call_args.args[0].split()
+
+
+def test_describe_replica_ids_follow_component_order(slurm_scheduler, mocker):
+    tunnel = LocalTunnel(job_dir="/path/to/tunnel")
+    run = mocker.patch.object(LocalTunnel, "run")
+    mocker.patch(
+        "nemo_run.run.torchx_backend.schedulers.slurm._get_job_dirs",
+        return_value={"12345": ("/path/to/job", tunnel, "log*")},
+    )
+    rows = [
+        "12345+2|RUNNING|run.worker",
+        "12345+2.batch|FAILED|batch",
+        "12345+0|COMPLETED|run.server",
+        "12345+1|PENDING|run.worker",
+    ]
+    for components in (rows, rows[::-1]):
+        run.return_value.stdout = "\n".join(["JobID|State|JobName", *components])
+        result = slurm_scheduler.describe("12345")
+        assert {
+            role.role: [(replica.id, replica.state) for replica in role.replicas]
+            for role in result.roles_statuses
+        } == {
+            "server": [(0, AppState.SUCCEEDED)],
+            "worker": [(0, AppState.PENDING), (1, AppState.RUNNING)],
+        }
 
 
 def test_list(slurm_scheduler):
@@ -232,6 +330,40 @@ def test_list(slurm_scheduler):
     assert len(result) == 1
     assert result[0].app_id == "12345"
     assert result[0].state == AppState.SUCCEEDED
+
+
+@pytest.mark.parametrize(
+    ("trainer_state", "expected"),
+    [
+        ("RUNNING", AppState.RUNNING),
+        (["OUT_OF_MEMORY"], AppState.FAILED),
+        (["PENDING", "REQUEUED"], AppState.PENDING),
+        (["COMPLETING"], AppState.UNKNOWN),
+        ([], AppState.UNKNOWN),
+    ],
+)
+@pytest.mark.parametrize("group", ["het", "array"])
+def test_list_grouped_job(slurm_scheduler, trainer_state, expected, group):
+    slurm_scheduler.tunnel = mock.MagicMock()
+    leader = {"job_id": 12345, group: {"job_id": 12345}, "state": {"current": "COMPLETED"}}
+    trainer = {"job_id": 12346, group: {"job_id": 12345}, "state": {"current": trainer_state}}
+    for components in ([leader, trainer], [trainer, leader]):
+        jobs = [
+            *components,
+            dict(leader, cluster="other"),
+            {
+                "job_id": 12347,
+                "het": {"job_id": 0},
+                "array": {"job_id": 0},
+                "state": {"current": "RUNNING"},
+            },
+        ]
+        slurm_scheduler.tunnel.run.return_value.stdout = json.dumps({"jobs": jobs})
+        assert [(app.app_id, app.state) for app in slurm_scheduler.list()] == [
+            ("12345", expected),
+            ("12345", AppState.SUCCEEDED),
+            ("12347", AppState.RUNNING),
+        ]
 
 
 def test_log_iter(slurm_scheduler):
