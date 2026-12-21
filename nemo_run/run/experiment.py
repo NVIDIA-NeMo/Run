@@ -902,10 +902,6 @@ For more information about `run.Config` and `run.Partial`, please refer to https
             and the status for a task using the local executor
             will be listed as UNKNOWN in most cases
         """
-        _set_current_experiment = False
-        if not self._current_experiment_token:
-            _current_experiment.set(self)
-            _set_current_experiment = True
 
         def _get_job_info_and_dict(
             idx: int, job: Job | JobGroup
@@ -955,8 +951,9 @@ For more information about `run.Config` and `run.Partial`, please refer to https
             job_info.extend(directory_info)
             return job_info, job_dict
 
-        self._initialize_tunnels(extract_from_executors=True)
+        token = _current_experiment.set(self)
         try:
+            self._initialize_tunnels(extract_from_executors=True)
             result_dict = {}
             job_infos: list[Group | None] = [None] * len(self.jobs)
 
@@ -996,21 +993,15 @@ For more information about `run.Config` and `run.Partial`, please refer to https
                 self.console.print(job_info, soft_wrap=True, new_line_start=True, highlight=False)
             self.console.print()
         finally:
-            if _set_current_experiment and self._current_experiment_token:
-                _current_experiment.reset(self._current_experiment_token)
-                self._current_experiment_token = None
+            _current_experiment.reset(token)
 
     def cancel(self, job_id: str):
         """
         Cancels an existing job if still running.
         """
-        _set_current_experiment = False
-        if not self._current_experiment_token:
-            _current_experiment.set(self)
-            _set_current_experiment = True
-
-        self.console.log(f"[bold cyan]Cancelling {job_id} if still running")
+        token = _current_experiment.set(self)
         try:
+            self.console.log(f"[bold cyan]Cancelling {job_id} if still running")
             job = next(filter(lambda x: x.id == job_id, self.jobs))
             job.cancel(runner=self._runner)
         except StopIteration:
@@ -1019,21 +1010,15 @@ For more information about `run.Config` and `run.Partial`, please refer to https
             self.console.log(f"[bold red]Failed to cancel {job_id}\nError: {e}\n")
             self.console.log(*traceback.format_exception(e))
         finally:
-            if _set_current_experiment and self._current_experiment_token:
-                _current_experiment.reset(self._current_experiment_token)
-                self._current_experiment_token = None
+            _current_experiment.reset(token)
 
     def logs(self, job_id: str, regex: str | None = None):
         """
         Prints the logs of the specified job_id, optionally filtered by regex.
         """
-        _set_current_experiment = False
-        if not self._current_experiment_token:
-            _current_experiment.set(self)
-            _set_current_experiment = True
-
-        self.console.log(f"[bold cyan]Fetching logs for {job_id}")
+        token = _current_experiment.set(self)
         try:
+            self.console.log(f"[bold cyan]Fetching logs for {job_id}")
             job = next(filter(lambda x: x.id == job_id, self.jobs))
             if isinstance(job, Job) and job.handle.endswith("direct_run"):
                 self.console.log("This job was run with direct=True.")
@@ -1052,9 +1037,7 @@ For more information about `run.Config` and `run.Partial`, please refer to https
         except StopIteration:
             self.console.log(f"[bold red]Job {job_id} not found")
         finally:
-            if _set_current_experiment and self._current_experiment_token:
-                _current_experiment.reset(self._current_experiment_token)
-                self._current_experiment_token = None
+            _current_experiment.reset(token)
 
     def reset(self) -> "Experiment":
         """
@@ -1078,11 +1061,7 @@ For more information about `run.Config` and `run.Partial`, please refer to https
         jobs = self._jobs
         self._jobs = []
         serializer = ZlibJSONSerializer()
-        _set_current_experiment = False
-        if not self._current_experiment_token:
-            _current_experiment.set(self)
-            _set_current_experiment = True
-
+        token = _current_experiment.set(self)
         try:
             if "__external_main__" not in sys.modules:
                 maybe_load_external_main(old_exp_dir)
@@ -1130,9 +1109,7 @@ For more information about `run.Config` and `run.Partial`, please refer to https
             self._launched = old_launched
             self._jobs = self._load_jobs()
         finally:
-            if _set_current_experiment and self._current_experiment_token:
-                _current_experiment.reset(self._current_experiment_token)
-                self._current_experiment_token = None
+            _current_experiment.reset(token)
 
         self._reconstruct = False
         return self
@@ -1192,19 +1169,12 @@ For more information about `run.Config` and `run.Partial`, please refer to https
 
         self._runner.close()
 
-        if (
-            _current_experiment is not None
-            and _current_experiment.get(None)
-            and self._current_experiment_token
-        ):
-            _current_experiment.reset(self._current_experiment_token)
-            self._current_experiment_token = None
-
     def __enter__(self) -> "Experiment":
-        self._current_experiment_token = _current_experiment.set(self)
         self.console.rule(
             f"[bold magenta]Entering Experiment {self._title} with id: {self._id}",
         )
+        # Python won't call __exit__ if printing the banner fails.
+        self._current_experiment_token = _current_experiment.set(self)
         return self
 
     def __exit__(self, exc_type, exc_value, tb):
@@ -1245,10 +1215,16 @@ For more information about `run.Config` and `run.Partial`, please refer to https
 
                 self._wait_for_jobs(jobs=self.jobs)
         finally:
-            if self._live_progress:
-                self._live_progress.stop()
+            if self._current_experiment_token is not None:
+                _current_experiment.reset(self._current_experiment_token)
+                self._current_experiment_token = None
 
-            self._cleanup(tunnels=False)
+            try:
+                if self._live_progress:
+                    self._live_progress.stop()
+            finally:
+                self._cleanup(tunnels=False)
+
             if self._launched:
                 Path(os.path.join(self._exp_dir, self._DONE_FILE)).touch()
                 if self._enable_goodbye_message:
