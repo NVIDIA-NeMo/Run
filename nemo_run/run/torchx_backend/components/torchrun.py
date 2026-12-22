@@ -16,7 +16,7 @@
 import os
 import random
 import shlex
-from typing import Optional
+from typing import Any, Optional
 
 import torchx
 import torchx.specs as specs
@@ -40,6 +40,28 @@ These are commonly set environment variables to debug PyTorch execution.
 """
 
 
+def _rdzv_conf_args(rdzv_conf: Optional[dict[str, Any]]) -> list[str]:
+    """Render ``rdzv_conf`` as torchrun's ``--rdzv-conf k1=v1,k2=v2`` arguments."""
+    if not rdzv_conf:
+        return []
+
+    pairs = []
+    for key, value in rdzv_conf.items():
+        key = str(key)
+        if not key or "=" in key or "," in key:
+            raise ValueError(
+                f"Invalid rdzv_conf key {key!r}: it must be non-empty without '=' or ','"
+            )
+        value = str(value).lower() if isinstance(value, bool) else str(value)
+        if "," in value:
+            raise ValueError(
+                f"Invalid rdzv_conf value {value!r} for {key!r}: it must not contain ','"
+            )
+        pairs.append(f"{key}={value}")
+
+    return ["--rdzv-conf", ",".join(pairs)]
+
+
 # Adapted from https://github.com/pytorch/torchx/blob/main/torchx/components/dist.py
 def torchrun(
     *script_args: str,
@@ -58,6 +80,7 @@ def torchrun(
     rdzv_port: int = 49450,
     rdzv_backend: str = "c10d",
     rdzv_id: Optional[int] = None,
+    rdzv_conf: Optional[dict[str, Any]] = None,
     mounts: Optional[list[str]] = None,
     debug: bool = False,
     dgxc: bool = False,
@@ -93,6 +116,7 @@ def torchrun(
         rdzv_port: the port on rank0's host to use for hosting the c10d store used for rendezvous.
                    Only takes effect when running multi-node. When running single node, this parameter
                    is ignored and a random free port is chosen.
+        rdzv_conf: extra rendezvous options, rendered as ``--rdzv-conf k1=v1,k2=v2``.
         mounts: mounts to mount into the worker environment/container (ex. type=<bind/volume>,src=/host,dst=/job[,readonly]).
                 See scheduler documentation for more info.
         debug: whether to run with preset debug flags enabled
@@ -166,6 +190,7 @@ def torchrun(
             rdzv_endpoint,
             "--rdzv-id",
             f"{rdzv_id or random.randint(1, 10000)}",
+            *_rdzv_conf_args(rdzv_conf),
             "--nnodes",
             num_nodes,
             "--nproc-per-node",
