@@ -36,6 +36,7 @@ import yaml
 from nemo_run.config import SCRIPTS_DIR
 from nemo_run.core.execution.base import Executor, ExecutorMacros
 from nemo_run.core.execution.launcher import Launcher
+from nemo_run.core.execution.utils import with_pvc_volume
 from nemo_run.core.packaging.base import Packager
 from nemo_run.core.packaging.git import GitArchivePackager
 
@@ -997,24 +998,7 @@ class NvcreExecutor(Executor):
         mount.  A PVC the caller already declared (e.g. mounted at ``/data``) is
         reused by name, but the workspace mount is ensured independently.
         """
-        volume_name = next(
-            (
-                v.get("name")
-                for v in self.volumes
-                if v.get("name")
-                and v.get("persistentVolumeClaim", {}).get("claimName") == self.workdir_pvc
-            ),
-            None,
-        )
-        if volume_name is None:
-            taken = {v.get("name") for v in self.volumes}
-            volume_name, n = "nemo-run-workdir", 0
-            while volume_name in taken:
-                n += 1
-                volume_name = f"nemo-run-workdir-{n}"
-            self.volumes.append(
-                {"name": volume_name, "persistentVolumeClaim": {"claimName": self.workdir_pvc}}
-            )
+        self.volumes, volume_name = with_pvc_volume(self.volumes, self.workdir_pvc)
 
         def normalized(path: str) -> str:
             return path.rstrip("/") or "/"
