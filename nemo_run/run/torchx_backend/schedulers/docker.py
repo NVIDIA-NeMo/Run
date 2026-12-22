@@ -22,7 +22,6 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from torchx.schedulers.api import (
-    AppDryRunInfo,
     DescribeAppResponse,
     Stream,
     filter_regex,
@@ -36,6 +35,7 @@ from torchx.schedulers.local_scheduler import (
 )
 from torchx.specs.api import (
     AppDef,
+    AppDryRunInfo,
     AppState,
     ReplicaStatus,
     Role,

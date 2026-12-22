@@ -22,13 +22,13 @@ from pathlib import Path
 from typing import Any, Optional
 
 from torchx.schedulers.api import (
-    AppDryRunInfo,
     DescribeAppResponse,
     ListAppResponse,
     Scheduler,
 )
 from torchx.specs import (
     AppDef,
+    AppDryRunInfo,
     AppState,
     ReplicaStatus,
     Role,
