@@ -342,6 +342,25 @@ class TestConfigSerializer:
         # Assert that the loaded dictionary matches the one we dumped
         assert loaded_dict_generic == dict_to_test
 
+    @pytest.mark.parametrize("ext", ["yaml", "yml", "json", "toml"])
+    def test_config_files_are_utf8(self, serializer, tmp_path, ext):
+        text = "caf\u00e9 \u6771\u4eac"
+        content = {
+            "json": f'{{"prompt": "{text}"}}',
+            "toml": f'prompt = "{text}"\n',
+        }.get(ext, f"prompt: {text}\n")
+
+        # A file written by an editor, read whatever the locale encoding is
+        file_path = tmp_path / f"config.{ext}"
+        file_path.write_text(content, encoding="utf-8")
+        assert serializer.load_dict(file_path) == {"prompt": text}
+
+        # load_dict and load read back what dump_dict and dump wrote
+        serializer.dump_dict({"prompt": text}, file_path)
+        assert serializer.load_dict(file_path) == {"prompt": text}
+        serializer.dump(Config(DummyClass, a=1, b=text), file_path)
+        assert serializer.load(file_path).b == text
+
     def test_dump_dict_format_override(self, serializer, sample_dict, tmp_path):
         file_path = tmp_path / "data.txt"  # Use wrong extension
 
