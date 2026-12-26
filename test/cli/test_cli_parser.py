@@ -498,6 +498,10 @@ class TestParseValue:
         assert parse_value(" ", str) == " "
         assert parse_value("True", str) == "True"
 
+    @pytest.mark.parametrize("value", ["Config.yaml", "PartialCheckpoint", "<Configurable>"])
+    def test_parse_str_with_buildable_prefix(self, value):
+        assert parse_value(value, str) == value
+
     def test_parse_bool(self):
         assert parse_value("true", bool) is True
         assert parse_value("True", bool) is True

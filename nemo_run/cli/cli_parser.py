@@ -795,12 +795,13 @@ class TypeParser:
         Raises:
             TypeParsingError: If parsing fails.
         """
-        if value.startswith("<Config") or value.startswith("<Partial"):
-            value = value[1:-1].replace("()", "")
-        if value.startswith("Config") or value.startswith("Partial"):
-            return self.parse_buildable(value, annotation)
-
         parser = self.get_parser(annotation)
+        if parser != self.parse_str:
+            if value.startswith("<Config") or value.startswith("<Partial"):
+                value = value[1:-1].replace("()", "")
+            if value.startswith("Config") or value.startswith("Partial"):
+                return self.parse_buildable(value, annotation)
+
         if len(value) >= 2 and value[0] == value[-1] == '"':
             value = value[1:-1]
         try:
