@@ -539,6 +539,31 @@ class TestSlurmBatchRequest:
         assert "--ntasks=8" in srun_cmd
         assert "--ntasks-per-node" not in srun_cmd
 
+    @pytest.mark.parametrize(
+        "kwargs, expected, unexpected",
+        [
+            ({"exclusive": True}, ["--exclusive "], ["--exclusive="]),
+            ({"exclusive": False}, [], ["--exclusive"]),
+            ({"exclusive": "user"}, ["--exclusive=user"], []),
+            ({"additional_parameters": {"mail-type": "END"}}, [], ["--additional-parameters"]),
+            ({"array": "0-3"}, [], ["--array"]),
+        ],
+    )
+    def test_srun_builds_valid_flags(self, kwargs, expected, unexpected):
+        # srun rejects --exclusive=True/False and has no --additional-parameters or --array.
+        executor = SlurmExecutor(account="account", tunnel=LocalTunnel(job_dir="/tmp"), **kwargs)
+        mock_slurm = MagicMock()
+        with patch.object(
+            SlurmExecutor, "slurm", new_callable=PropertyMock, return_value=mock_slurm
+        ):
+            executor.srun("echo hi", job_name="interactive")
+
+        srun_cmd = mock_slurm.run.call_args.args[0]
+        for flag in expected:
+            assert flag in srun_cmd
+        for flag in unexpected:
+            assert flag not in srun_cmd
+
     def test_ntasks_rejected_for_heterogeneous(self):
         with pytest.raises(AssertionError, match="ntasks cannot be combined with heterogeneous"):
             SlurmExecutor(account="account", ntasks=8, heterogeneous=True)
