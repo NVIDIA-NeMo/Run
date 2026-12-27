@@ -649,6 +649,11 @@ def dictconfig_to_dot_list(
         result.append((prefix, "=", "Config"))
 
     for key, value in config.items():
+        # Files written by --to-yaml/--to-json/--to-toml name the entrypoint in top-level
+        # _target_/_partial_ keys. The entrypoint is already known, so they are not arguments.
+        if not prefix and key in ("_target_", "_partial_"):
+            continue
+
         op_match = re.match(r"(.+?)([*+-]?=)$", key)
         if op_match:
             clean_key, op = op_match.groups()
