@@ -222,20 +222,23 @@ class SkypilotExecutor(Executor):
     def status(
         cls: Type["SkypilotExecutor"], app_id: str
     ) -> tuple[Optional["status_lib.ClusterStatus"], Optional[dict]]:
-        import sky.core as sky_core
         import sky.exceptions as sky_exceptions
+        from sky import get, queue, status
         from sky.utils import status_lib
 
         cluster, _, job_id = cls.parse_app(app_id)
         try:
-            cluster_details = sky_core.status(cluster)[0]
-            cluster_status: status_lib.ClusterStatus = cluster_details["status"]
+            # Use the same API server as launch, not sky.core's local cluster state.
+            clusters = get(status(cluster_names=[cluster]))
+            if not clusters:
+                return None, None
+            cluster_status: status_lib.ClusterStatus = clusters[0]["status"]
         except Exception:
             return None, None
 
         try:
-            job_queue = sky_core.queue(cluster, all_users=True)
-            job_details = next(filter(lambda job: job["job_id"] == job_id, job_queue))
+            job_queue = get(queue(cluster, all_users=True))
+            job_details = next((job for job in job_queue if job["job_id"] == job_id), None)
         except sky_exceptions.ClusterNotUpError:
             return cluster_status, None
 
@@ -243,18 +246,18 @@ class SkypilotExecutor(Executor):
 
     @classmethod
     def cancel(cls: Type["SkypilotExecutor"], app_id: str):
-        from sky.core import cancel
+        from sky import cancel, get
 
         cluster_name, _, job_id = cls.parse_app(app_id=app_id)
         _, job_details = cls.status(app_id=app_id)
         if not job_details:
             return
 
-        cancel(cluster_name=cluster_name, job_ids=[job_id])
+        get(cancel(cluster_name=cluster_name, job_ids=[job_id]))
 
     @classmethod
     def logs(cls: Type["SkypilotExecutor"], app_id: str, fallback_path: Optional[str]):
-        import sky.core as sky_core
+        from sky import tail_logs
         from sky.skylet import job_lib
 
         cluster, _, job_id = cls.parse_app(app_id)
@@ -274,7 +277,7 @@ class SkypilotExecutor(Executor):
 
                 return
 
-        sky_core.tail_logs(cluster, job_id)
+        tail_logs(cluster, job_id, follow=True)
 
     @property
     def workdir(self) -> str:
@@ -454,11 +457,11 @@ cd /nemo_run/code
         return job_id, handle
 
     def cleanup(self, handle: str):
-        import sky.core as sky_core
+        from sky import download_logs
 
         _, _, path_str = handle.partition("://")
         path = path_str.split("/")
         app_id = path[1]
 
         cluster, _, job_id = self.parse_app(app_id)
-        sky_core.download_logs(cluster, job_ids=[job_id])
+        download_logs(cluster, job_ids=[str(job_id)])

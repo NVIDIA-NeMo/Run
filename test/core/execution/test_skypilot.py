@@ -15,7 +15,7 @@
 
 import os
 import tempfile
-from unittest.mock import MagicMock, mock_open, patch
+from unittest.mock import MagicMock, call, mock_open, patch
 
 import pytest
 
@@ -268,69 +268,50 @@ class TestSkypilotExecutor:
         assert config["infra"] == "k8s/my-context"
         assert config["network_tier"] == "best"
 
-    @patch("sky.core.status")
-    @patch("sky.core.queue")
-    @patch("nemo_run.core.execution.skypilot.SkypilotExecutor.parse_app")
-    def test_status_success(self, mock_parse_app, mock_queue, mock_status):
-        # Set up mocks
-        mock_cluster_status = MagicMock()
-        mock_status.return_value = [{"status": mock_cluster_status}]
+    @patch("sky.get")
+    @patch("sky.queue", return_value="queue-request")
+    @patch("sky.status", return_value="status-request")
+    def test_status_success(self, mock_status, mock_queue, mock_get):
+        job = {"job_id": 123, "status": "RUNNING"}
+        mock_get.side_effect = [[{"status": "UP"}], [{"job_id": 456}, job]]
 
-        mock_job_details = {"job_id": 123, "status": "RUNNING"}
-        mock_queue.return_value = [mock_job_details]
-
-        mock_parse_app.return_value = ("cluster-name", "task-name", 123)
-
-        # Call the method
         status, details = SkypilotExecutor.status("app___cluster-name___task-name___123")
 
-        # Verify results
-        assert status == mock_cluster_status
-        assert details == mock_job_details
-        mock_status.assert_called_once_with("cluster-name")
+        assert status == "UP"
+        assert details == job
+        mock_status.assert_called_once_with(cluster_names=["cluster-name"])
         mock_queue.assert_called_once_with("cluster-name", all_users=True)
+        assert mock_get.call_args_list == [call("status-request"), call("queue-request")]
 
-    @patch("sky.core.status")
-    @patch("nemo_run.core.execution.skypilot.SkypilotExecutor.parse_app")
-    def test_status_cluster_not_found(self, mock_parse_app, mock_status):
-        # Set up mocks
-        mock_status.side_effect = Exception("Cluster not found")
-        mock_parse_app.return_value = ("cluster-name", "task-name", 123)
+    @pytest.mark.parametrize("result", [[], RuntimeError("Cluster lookup failed")])
+    @patch("sky.queue")
+    @patch("sky.get")
+    @patch("sky.status")
+    def test_status_cluster_not_found(self, mock_status, mock_get, mock_queue, result):
+        mock_get.side_effect = [result]
+        assert SkypilotExecutor.status("app___cluster-name___task-name___123") == (None, None)
+        mock_get.assert_called_once_with(mock_status.return_value)
+        mock_queue.assert_not_called()
 
-        # Call the method
-        status, job_details = SkypilotExecutor.status("app___cluster-name___task-name___123")
+    @patch("sky.get")
+    @patch("sky.queue")
+    @patch("sky.status")
+    def test_status_cluster_not_up(self, mock_status, mock_queue, mock_get):
+        from sky.exceptions import ClusterNotUpError
 
-        # Verify results
-        assert status is None
-        assert job_details is None
+        mock_get.side_effect = [[{"status": "INIT"}], ClusterNotUpError("Cluster not up")]
 
-    @patch("sky.core.status")
-    @patch("sky.core.queue")
-    @patch("nemo_run.core.execution.skypilot.SkypilotExecutor.parse_app")
-    def test_status_cluster_not_up(self, mock_parse_app, mock_queue, mock_status):
-        # Create a mock exception instead of importing the real one
-        class MockClusterNotUpError(Exception):
-            pass
+        assert SkypilotExecutor.status("app___cluster-name___task-name___123") == ("INIT", None)
 
-        # Set up mocks
-        mock_cluster_status = MagicMock()
-        mock_status.return_value = [{"status": mock_cluster_status}]
-        mock_queue.side_effect = MockClusterNotUpError("Cluster not up")
-        mock_parse_app.return_value = ("cluster-name", "task-name", 123)
+    @patch("sky.get")
+    @patch("sky.queue")
+    @patch("sky.status")
+    def test_status_job_not_yet_listed(self, mock_status, mock_queue, mock_get):
+        mock_get.side_effect = [[{"status": "UP"}], [{"job_id": 456}]]
 
-        # Patch the ClusterNotUpError class in sky.exceptions
-        with patch(
-            "sky.exceptions.ClusterNotUpError",
-            MockClusterNotUpError,
-        ):
-            # Call the method
-            status, job_details = SkypilotExecutor.status("app___cluster-name___task-name___123")
+        assert SkypilotExecutor.status("app___cluster-name___task-name___123") == ("UP", None)
 
-            # Verify results
-            assert status == mock_cluster_status
-            assert job_details is None
-
-    @patch("sky.core.tail_logs")
+    @patch("sky.tail_logs")
     @patch("sky.skylet.job_lib.JobStatus.is_terminal")
     @patch("nemo_run.core.execution.skypilot.SkypilotExecutor.status")
     @patch("nemo_run.core.execution.skypilot.SkypilotExecutor.parse_app")
@@ -344,7 +325,7 @@ class TestSkypilotExecutor:
         SkypilotExecutor.logs("app___cluster-name___task-name___123", "/path/to/logs")
 
         # Verify results
-        mock_tail_logs.assert_called_once_with("cluster-name", 123)
+        mock_tail_logs.assert_called_once_with("cluster-name", 123, follow=True)
 
     @patch("sky.skylet.job_lib.JobStatus.is_terminal")
     @patch("nemo_run.core.execution.skypilot.SkypilotExecutor.status")
@@ -368,10 +349,11 @@ class TestSkypilotExecutor:
         mock_open.assert_called_once()
         mock_print.assert_called_with("Test log content", end="", flush=True)
 
-    @patch("sky.core.cancel")
+    @patch("sky.get")
+    @patch("sky.cancel")
     @patch("nemo_run.core.execution.skypilot.SkypilotExecutor.status")
     @patch("nemo_run.core.execution.skypilot.SkypilotExecutor.parse_app")
-    def test_cancel(self, mock_parse_app, mock_status, mock_cancel):
+    def test_cancel(self, mock_parse_app, mock_status, mock_cancel, mock_get):
         # Setup mocks
         mock_parse_app.return_value = ("cluster-name", "task-name", 123)
         mock_status.return_value = (None, {"job_id": 123, "status": "RUNNING"})
@@ -381,11 +363,13 @@ class TestSkypilotExecutor:
 
         # Verify results
         mock_cancel.assert_called_once_with(cluster_name="cluster-name", job_ids=[123])
+        mock_get.assert_called_once_with(mock_cancel.return_value)
 
-    @patch("sky.core.cancel")
+    @patch("sky.get")
+    @patch("sky.cancel")
     @patch("nemo_run.core.execution.skypilot.SkypilotExecutor.status")
     @patch("nemo_run.core.execution.skypilot.SkypilotExecutor.parse_app")
-    def test_cancel_no_job(self, mock_parse_app, mock_status, mock_cancel):
+    def test_cancel_no_job(self, mock_parse_app, mock_status, mock_cancel, mock_get):
         # Setup mocks
         mock_parse_app.return_value = ("cluster-name", "task-name", 123)
         mock_status.return_value = (None, None)
@@ -395,6 +379,7 @@ class TestSkypilotExecutor:
 
         # Verify results - should not cancel if no job details
         mock_cancel.assert_not_called()
+        mock_get.assert_not_called()
 
     @patch("nemo_run.core.execution.skypilot.Path")
     @patch("nemo_run.core.execution.skypilot.os.path.join", return_value="/path/to/mock")
@@ -431,12 +416,10 @@ class TestSkypilotExecutor:
         assert job_id == 123
         assert handle is mock_handle
 
-    def test_cleanup(self, executor):
-        # Skip the actual cleanup test due to file operation issues
-        # Just check if the method exists
-        assert hasattr(SkypilotExecutor, "cleanup")
-        # Fake a successful test
-        assert True
+    @patch("sky.download_logs")
+    def test_cleanup(self, mock_download_logs, executor):
+        executor.cleanup("skypilot://nemo_run/app___cluster-name___task-name___123")
+        mock_download_logs.assert_called_once_with("cluster-name", job_ids=["123"])
 
     def test_workdir(self, executor):
         # Set job_dir for the test
