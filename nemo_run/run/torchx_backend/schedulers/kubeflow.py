@@ -16,6 +16,7 @@
 import json
 import logging
 import os
+import re
 import shutil
 import tempfile
 from dataclasses import dataclass
@@ -35,7 +36,7 @@ from torchx.schedulers.api import (
 )
 from torchx.specs import AppDef, AppState, ReplicaStatus, Role, RoleStatus, runopts
 
-from nemo_run.config import get_nemorun_home
+from nemo_run.config import RUNDIR_NAME, SCRIPTS_DIR, get_nemorun_home
 from nemo_run.core.execution.base import Executor
 from nemo_run.core.execution.kubeflow import KubeflowExecutor, KubeflowJobState
 from nemo_run.core.serialization.zlib_json import ZlibJSONSerializer
@@ -53,6 +54,21 @@ KUBEFLOW_STATES: dict[Optional[KubeflowJobState], AppState] = {
 }
 
 log = logging.getLogger(__name__)
+
+
+def _translate_path(arg: str, paths: dict[str, str], code_dir: str) -> str:
+    """Translate a path or key=path, preserving Torchrun's shell quoting."""
+    quote = arg[:1] if len(arg) > 1 and arg[0] in "'\"" and arg[-1] == arg[0] else ""
+    token = arg[1:-1] if quote else arg
+    option = re.match(r"[-+\w.]+=", token)
+    prefix = option.group() if option else ""
+    value = token[len(prefix) :]
+    if value == code_dir or value.startswith(f"{code_dir}/"):
+        return arg
+    for source, target in paths.items():
+        if source and (value == source or value.startswith(f"{source}/")):
+            return f"{quote}{prefix}{target}{value[len(source) :]}{quote}"
+    return arg
 
 
 @dataclass
@@ -99,13 +115,27 @@ class KubeflowScheduler(SchedulerMixin, Scheduler[dict[str, str]]):  # type: ign
         # Jinja2 template (env vars + training command) and point the job at
         # it so torchrun / launcher details stay out of the manifest.
         if executor.workdir_pvc and getattr(executor, "job_dir", None):
-            # Rewrite any local workdir_local_path references in the cmd.
+            code_dir = executor.trainer_code_dir
+            rundir = f"/{RUNDIR_NAME}"
+            paths = {os.path.join(executor.job_dir, "configs"): f"{code_dir}/configs"}
             if executor.workdir_local_path:
-                local_prefix = executor.workdir_local_path.rstrip(os.sep)
-                pod_prefix = executor.code_dir.rstrip("/")
-                cmd = [c.replace(local_prefix, pod_prefix) for c in cmd]
+                paths[executor.workdir_local_path.rstrip(os.sep)] = code_dir
+
+            if any(m.get("mountPath", "").rstrip("/") == rundir for m in executor.volume_mounts):
+                # The caller owns this namespace. Only redirect the inline script
+                # written by packaging for this role.
+                script = f"{SCRIPTS_DIR}/{role.name}.sh"
+                if (Path(executor.job_dir) / script).is_file():
+                    paths[f"{rundir}/{script}"] = f"{code_dir}/{script}"
+            elif executor.workdir_local_path:
+                paths[rundir] = code_dir
+            else:
+                paths[f"{rundir}/{SCRIPTS_DIR}"] = f"{code_dir}/{SCRIPTS_DIR}"
+                paths[f"{rundir}/configs"] = f"{code_dir}/configs"
+
+            cmd = [_translate_path(arg, paths, code_dir) for arg in cmd]
             executor.materialize_launch_script(cmd)
-            cmd = ["/bin/bash", f"{executor.code_dir}/launch.sh"]
+            cmd = ["/bin/bash", f"{code_dir}/launch.sh"]
 
         req = KubeflowJobRequest(app=app, executor=executor, cmd=cmd, name=role.name)
 

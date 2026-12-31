@@ -241,95 +241,83 @@ class TestKubeflowExecutor:
         assert "imagePullSecrets" in pod_spec
         assert "resourceClaims" in pod_spec
 
-    # ── get_job_body(): code dir mounted at /nemo_run via subPath ─────────────
+    # ── get_job_body(): workspace mounts ─────────────
 
     @staticmethod
     def _pod_volumes(body: dict) -> tuple[list[dict], list[dict]]:
         pod_spec = body["spec"]["podTemplateOverrides"][0]["spec"]
         return pod_spec.get("volumes", []), pod_spec["containers"][0]["volumeMounts"]
 
-    def test_get_trainjob_body_reuses_workdir_pvc_volume_for_code_mount(self, mock_k8s_clients):
+    def test_trainjob_reuses_model_cache_after_package(self, mock_k8s_clients):
+        volumes = [
+            {"name": "dshm", "emptyDir": {"medium": "Memory"}},
+            {"name": "model-cache", "persistentVolumeClaim": {"claimName": "model-cache"}},
+        ]
+        mounts = [
+            {"name": "dshm", "mountPath": "/dev/shm"},
+            {"name": "model-cache", "mountPath": "/nemo-workspace"},
+        ]
         e = KubeflowExecutor(
             image="test:latest",
-            workdir_pvc="my-pvc",
+            workdir_pvc="model-cache",
             workdir_pvc_path="/nemo-workspace",
-            volumes=[{"name": "ws", "persistentVolumeClaim": {"claimName": "my-pvc"}}],
-            volume_mounts=[{"name": "ws", "mountPath": "/nemo-workspace"}],
+            volumes=list(volumes),
+            volume_mounts=list(mounts),
         )
         e.assign("exp-1", "/local/exp-1", "task-1", "task-1")
-
-        volumes, mounts = self._pod_volumes(e.get_job_body("code-job", ["echo"]))
-
-        subpath = f"{getpass.getuser()}/exp-1/task-1/code"
-        assert volumes == [{"name": "ws", "persistentVolumeClaim": {"claimName": "my-pvc"}}]
-        assert mounts == [
-            {"name": "ws", "mountPath": "/nemo-workspace"},
-            {"name": "ws", "mountPath": "/nemo_run", "subPath": subpath},
-        ]
-        assert e.code_dir == f"/nemo-workspace/{subpath}"
-
-    def test_get_trainjob_body_code_mount_inherits_read_only_workspace(self, mock_k8s_clients):
-        workspace_mount = {"name": "ws", "mountPath": "/nemo-workspace/", "readOnly": True}
-        e = KubeflowExecutor(
-            image="test:latest",
-            workdir_pvc="my-pvc",
-            workdir_pvc_path="/nemo-workspace",
-            volumes=[{"name": "ws", "persistentVolumeClaim": {"claimName": "my-pvc"}}],
-            volume_mounts=[dict(workspace_mount)],
-        )
-
-        _, mounts = self._pod_volumes(e.get_job_body("code-job", ["echo"]))
-
-        assert mounts == [
-            workspace_mount,
+        code = f"/nemo-workspace/{getpass.getuser()}/exp-1/task-1/code"
+        command = ["/bin/bash", f"{code}/launch.sh"]
+        before = e.get_job_body("code-job", command)
+        with patch.object(e, "copy_to_workspace") as copy:
+            e.package(e.packager, "task-1")
+        copy.assert_called_once_with(e.job_dir, code, label="task-1")
+        body = e.get_job_body("code-job", command)
+        assert body == before
+        assert body["spec"]["podTemplateOverrides"] == [
             {
-                "name": "ws",
-                "mountPath": "/nemo_run",
-                "subPath": f"{getpass.getuser()}/code",
-                "readOnly": True,
-            },
-        ]
-        assert e.volume_mounts == [workspace_mount]
-
-    @pytest.mark.parametrize(
-        "workspace_mount",
-        [
-            {"name": "ws", "mountPath": "/nemo-workspace"},
-            {"name": "ws", "mountPath": "/nemo-workspace", "readOnly": False},
-            {"name": "ws", "mountPath": "/data", "readOnly": True},
-        ],
-    )
-    def test_get_trainjob_body_code_mount_omits_read_only_otherwise(
-        self, mock_k8s_clients, workspace_mount
-    ):
-        e = KubeflowExecutor(
-            image="test:latest",
-            workdir_pvc="my-pvc",
-            workdir_pvc_path="/nemo-workspace",
-            volumes=[{"name": "ws", "persistentVolumeClaim": {"claimName": "my-pvc"}}],
-            volume_mounts=[workspace_mount],
-        )
-
-        _, mounts = self._pod_volumes(e.get_job_body("code-job", ["echo"]))
-
-        assert mounts[0] == workspace_mount
-        assert "readOnly" not in mounts[1]
-
-    def test_get_trainjob_body_declares_workdir_pvc_volume_when_missing(self, mock_k8s_clients):
-        e = KubeflowExecutor(image="test:latest", workdir_pvc="my-pvc")
-
-        volumes, mounts = self._pod_volumes(e.get_job_body("code-job", ["echo"]))
-
-        assert volumes == [
-            {"name": "nemo-run-workdir", "persistentVolumeClaim": {"claimName": "my-pvc"}}
-        ]
-        assert mounts == [
-            {
-                "name": "nemo-run-workdir",
-                "mountPath": "/nemo_run",
-                "subPath": f"{getpass.getuser()}/code",
+                "targetJobs": [{"name": "node"}],
+                "spec": {
+                    "volumes": volumes,
+                    "containers": [{"name": "node", "volumeMounts": mounts}],
+                },
             }
         ]
+
+    @pytest.mark.parametrize("path", ["/nemo-workspace/", "/data", "/nemo_run"])
+    def test_trainjob_preserves_read_only_mount(self, mock_k8s_clients, path):
+        mount = {"name": "ws", "mountPath": path, "readOnly": True}
+        e = KubeflowExecutor(
+            image="test:latest",
+            workdir_pvc="my-pvc",
+            workdir_pvc_path="/nemo-workspace",
+            volumes=[{"name": "ws", "persistentVolumeClaim": {"claimName": "my-pvc"}}],
+            volume_mounts=[dict(mount)],
+        )
+        _, mounts = self._pod_volumes(e.get_job_body("code-job", ["echo"]))
+        assert mounts == [mount]
+        assert e.trainer_code_dir == f"{path.rstrip('/')}/{getpass.getuser()}/code"
+
+    @pytest.mark.parametrize("declared", [False, True])
+    @pytest.mark.parametrize("workspace", ["/nemo_run", "/nemo-workspace"])
+    def test_trainjob_mounts_scoped_code(self, mock_k8s_clients, declared, workspace):
+        name = "ws" if declared else "nemo-run-workdir"
+        volume = {"name": name, "persistentVolumeClaim": {"claimName": "my-pvc"}}
+        e = KubeflowExecutor(
+            image="test:latest",
+            workdir_pvc="my-pvc",
+            workdir_pvc_path=workspace,
+            volumes=[volume] if declared else [],
+        )
+        e.assign("exp", "/local", "task", "task")
+        command = ["/bin/bash", "/nemo_run/launch.sh"]
+        body = e.get_job_body("code-job", command)
+        volumes, mounts = self._pod_volumes(body)
+        subpath = f"{getpass.getuser()}/exp/task/code"
+        assert volumes == [volume]
+        assert mounts == [{"name": name, "mountPath": "/nemo_run", "subPath": subpath}]
+        assert body["spec"]["trainer"]["command"] == command
+        assert e.trainer_code_dir == "/nemo_run"
+        assert e.code_dir == f"{workspace}/{subpath}"
 
     def test_get_trainjob_body_workdir_volume_name_avoids_collision(self, mock_k8s_clients):
         e = KubeflowExecutor(
@@ -366,6 +354,24 @@ class TestKubeflowExecutor:
 
         assert volumes == [{"name": "ws", "persistentVolumeClaim": {"claimName": "my-pvc"}}]
         assert mounts == [{"name": "ws", "mountPath": "/nemo_run/"}]
+
+    def test_caller_rundir_and_workspace_mounts_take_precedence(self, mock_k8s_clients):
+        mounts = [
+            {"name": "other", "mountPath": "/nemo_run/"},
+            {"name": "ws", "mountPath": "/workspace", "readOnly": True},
+        ]
+        e = KubeflowExecutor(
+            image="test:latest",
+            workdir_pvc="my-pvc",
+            workdir_pvc_path="/workspace",
+            volumes=[
+                {"name": "other", "emptyDir": {}},
+                {"name": "ws", "persistentVolumeClaim": {"claimName": "my-pvc"}},
+            ],
+            volume_mounts=list(mounts),
+        )
+        assert self._pod_volumes(e.get_job_body("job", ["echo"])) == (e.volumes, mounts)
+        assert e.trainer_code_dir == e.code_dir
 
     def test_get_trainjob_body_does_not_mutate_executor(self, mock_k8s_clients):
         e = KubeflowExecutor(

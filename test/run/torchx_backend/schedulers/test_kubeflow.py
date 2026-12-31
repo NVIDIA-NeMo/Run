@@ -13,6 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import getpass
+import shlex
+from pathlib import Path
 from unittest import mock
 from unittest.mock import MagicMock, patch
 
@@ -20,7 +23,9 @@ import pytest
 from torchx.schedulers.api import AppDryRunInfo
 from torchx.specs import AppDef, AppState, Role
 
+from nemo_run.config import Script
 from nemo_run.core.execution.kubeflow import KubeflowExecutor, KubeflowJobState
+from nemo_run.run.torchx_backend.packaging import package
 from nemo_run.run.torchx_backend.schedulers.kubeflow import (
     KUBEFLOW_STATES,
     KubeflowScheduler,
@@ -339,9 +344,9 @@ def test_submit_dryrun_with_workdir_pvc_and_local_path(scheduler, mock_app_def, 
     with mock.patch.object(KubeflowExecutor, "materialize_launch_script") as mock_mat:
         dryrun_info = scheduler._submit_dryrun(app, e)
 
-    mock_mat.assert_called_once()
+    mock_mat.assert_called_once_with(["python", "/nemo_run/train.py"])
     # cmd should be rewritten to bash launch.sh
-    assert dryrun_info.request.cmd == ["/bin/bash", f"{e.code_dir}/launch.sh"]
+    assert dryrun_info.request.cmd == ["/bin/bash", "/nemo_run/launch.sh"]
 
 
 def test_submit_dryrun_with_workdir_pvc_no_local_path(scheduler, mock_app_def, mock_k8s, tmp_path):
@@ -358,7 +363,7 @@ def test_submit_dryrun_with_workdir_pvc_no_local_path(scheduler, mock_app_def, m
         dryrun_info = scheduler._submit_dryrun(mock_app_def, e)
 
     mock_mat.assert_called_once()
-    assert dryrun_info.request.cmd == ["/bin/bash", f"{e.code_dir}/launch.sh"]
+    assert dryrun_info.request.cmd == ["/bin/bash", "/nemo_run/launch.sh"]
 
 
 # ── schedule: raises when no job_name returned ────────────────────────────────
@@ -506,3 +511,128 @@ def test_get_job_dirs_skips_corrupt_entries(tmp_path):
     # Should not raise; corrupt entry is skipped (executor stays as string or is absent)
     result = _get_job_dirs()
     assert "bad_app" in result
+
+
+@pytest.mark.parametrize("workspace", ["/nemo_run", "/nemo-workspace"])
+@pytest.mark.parametrize("declared", [False, True])
+def test_staged_launch_paths(scheduler, mock_k8s, tmp_path, workspace, declared):
+    volume = {"name": "cache", "persistentVolumeClaim": {"claimName": "cache"}}
+    mount = {"name": "cache", "mountPath": workspace, "readOnly": True}
+    e = KubeflowExecutor(
+        image="test:latest",
+        workdir_pvc="cache",
+        workdir_pvc_path=workspace,
+        volumes=[volume] if declared else [],
+        volume_mounts=[mount] if declared else [],
+    )
+    e.assign("exp", str(tmp_path), "task", "task")
+    app = package("task", Script(inline="echo ok", entrypoint="bash"), e)
+    (config,) = e.package_configs(("task_cfg", "config"))
+    app.roles[0].args.extend(
+        [
+            config,
+            "--file=/nemo_run/configs/task_cfg",
+            "/nemo_run/scripts-old/file",
+            "/other/nemo_run/scripts/file",
+            "/nemo_run/data/model",
+        ]
+    )
+    req = scheduler._submit_dryrun(app, e).request
+    with patch.object(e, "copy_to_workspace"):
+        e.package(e.packager, "task")
+    body = e.get_job_body(req.name, req.cmd)
+    code = e.code_dir if declared else "/nemo_run"
+    assert body["spec"]["trainer"]["command"] == ["/bin/bash", f"{code}/launch.sh"]
+    pod = body["spec"]["podTemplateOverrides"][0]["spec"]
+    mounts = pod["containers"][0]["volumeMounts"]
+    scoped = {
+        "name": "nemo-run-workdir",
+        "mountPath": "/nemo_run",
+        "subPath": f"{getpass.getuser()}/exp/task/code",
+    }
+    assert mounts == [mount if declared else scoped]
+    assert (Path(e.job_dir) / "scripts/task.sh").is_file()
+    launch = (Path(e.job_dir) / "launch.sh").read_text()
+    config_root = "/nemo_run" if workspace == "/nemo_run" else code
+    assert (
+        f"bash {code}/scripts/task.sh {code}/configs/task_cfg "
+        f"--file={config_root}/configs/task_cfg /nemo_run/scripts-old/file "
+        "/other/nemo_run/scripts/file /nemo_run/data/model"
+    ) in launch
+
+
+@pytest.mark.parametrize("caller_rundir", [False, True])
+def test_local_workdir_overrides(scheduler, mock_k8s, tmp_path, caller_rundir):
+    volumes = [{"name": "cache", "persistentVolumeClaim": {"claimName": "cache"}}]
+    mounts = [{"name": "cache", "mountPath": "/workspace", "readOnly": True}]
+    if caller_rundir:
+        volumes.append({"name": "other", "emptyDir": {}})
+        mounts.append({"name": "other", "mountPath": "/nemo_run/"})
+    e = KubeflowExecutor(
+        image="test:latest",
+        workdir_pvc="cache",
+        workdir_pvc_path="/workspace",
+        workdir_local_path="/checkout/",
+        volumes=volumes,
+        volume_mounts=mounts,
+    )
+    e.assign("exp", str(tmp_path), "task", "task")
+    args = [
+        "/nemo_run/train.py",
+        "model.config=/checkout/configs/model.yaml",
+        "--config=/checkout/configs/model.yaml",
+        shlex.quote("+model.config=/checkout/configs/my model.yaml"),
+        "other=/checkout-old/config",
+        "text=prefix/checkout/train.py",
+        "echo /checkout/train.py",
+    ]
+    role = Role(name="task", image=e.image, entrypoint="torchrun", args=args)
+    with patch.object(e, "materialize_launch_script") as render:
+        req = scheduler._submit_dryrun(AppDef(name="app", roles=[role]), e).request
+    code = e.code_dir
+    assert req.cmd == ["/bin/bash", f"{code}/launch.sh"]
+    render.assert_called_once_with(
+        [
+            "torchrun",
+            "/nemo_run/train.py" if caller_rundir else f"{code}/train.py",
+            f"model.config={code}/configs/model.yaml",
+            f"--config={code}/configs/model.yaml",
+            shlex.quote(f"+model.config={code}/configs/my model.yaml"),
+            *args[4:],
+        ]
+    )
+
+
+@pytest.mark.parametrize("inline", [False, True])
+def test_caller_rundir_preserves_training_files(scheduler, mock_k8s, tmp_path, inline):
+    e = KubeflowExecutor(
+        image="test:latest",
+        workdir_pvc="cache",
+        workdir_pvc_path="/workspace",
+        workdir_local_path="/checkout",
+        volumes=[
+            {"name": "cache", "persistentVolumeClaim": {"claimName": "cache"}},
+            {"name": "training", "persistentVolumeClaim": {"claimName": "training"}},
+        ],
+        volume_mounts=[
+            {"name": "cache", "mountPath": "/workspace"},
+            {"name": "training", "mountPath": "/nemo_run/", "readOnly": True},
+        ],
+    )
+    e.assign("exp", str(tmp_path), "task", "task")
+    caller_script = "/nemo_run/scripts/train.py"
+    script = Script(inline="echo ok") if inline else Script(path=caller_script, entrypoint="python")
+    app = package("task", script, e)
+    (config,) = e.package_configs(("model.yaml", "model"))
+    app.roles[0].args.extend(["--cfg=/nemo_run/configs/model.yaml", config, "/checkout/data"])
+    with patch.object(e, "materialize_launch_script") as render:
+        scheduler._submit_dryrun(app, e)
+    render.assert_called_once_with(
+        [
+            script.entrypoint,
+            f"{e.code_dir}/scripts/task.sh" if inline else caller_script,
+            "--cfg=/nemo_run/configs/model.yaml",
+            f"{e.code_dir}/configs/model.yaml",
+            f"{e.code_dir}/data",
+        ]
+    )

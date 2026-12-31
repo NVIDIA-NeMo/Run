@@ -25,6 +25,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from enum import Enum
+from pathlib import PurePosixPath
 from typing import Any, Iterable, Optional
 
 from jinja2 import Environment, PackageLoader, select_autoescape
@@ -243,43 +244,41 @@ class KubeflowExecutor(Executor):
         return resources
 
     def _trainer_volumes(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        """Return the trainer pod's volumes and the ``node`` container's volumeMounts.
+        """Mount the workspace once. Trainer keys volumeMounts by volume name."""
+        mounts = list(self.volume_mounts)
+        if not self.workdir_pvc:
+            return list(self.volumes), mounts
 
-        When ``workdir_pvc`` is set, the job's code directory on the PVC is
-        mounted at ``/nemo_run`` via ``subPath`` so pod-side ``/nemo_run/...``
-        paths resolve, mirroring the Slurm executor's ``job_dir:/nemo_run``
-        mount. The kubelet creates the mount point, so non-root images work.
-        The code mount is read-only when the caller's workspace mount is.
-        A ``/nemo_run`` mount the caller already declares takes precedence.
-        ``self.volumes`` and ``self.volume_mounts`` are never mutated.
-        """
-        rundir = f"/{RUNDIR_NAME}"
-        mount_paths = {(vm.get("mountPath") or "").rstrip("/") for vm in self.volume_mounts}
-        if not self.workdir_pvc or rundir in mount_paths:
-            return list(self.volumes), list(self.volume_mounts)
-        volumes, volume_name = with_pvc_volume(self.volumes, self.workdir_pvc)
-        code_mount = {"name": volume_name, "mountPath": rundir, "subPath": self._code_subpath}
-        if self._workspace_mount_is_read_only(volume_name):
-            code_mount["readOnly"] = True
-        return volumes, [*self.volume_mounts, code_mount]
+        volumes, name = with_pvc_volume(self.volumes, self.workdir_pvc)
+        if any(m.get("name") == name for m in mounts):
+            return volumes, mounts
 
-    def _workspace_mount_is_read_only(self, volume_name: str) -> bool:
-        """Whether the caller mounts *volume_name* read-only at ``workdir_pvc_path``.
+        # Only expose this job's directory. Keep a caller's own /nemo_run intact.
+        target = f"/{RUNDIR_NAME}"
+        if any(m.get("mountPath", "").rstrip("/") == target for m in mounts):
+            target = self.code_dir
+        mounts.append({"name": name, "mountPath": target, "subPath": self._code_subpath})
+        return volumes, mounts
 
-        Args:
-            volume_name: Name of the pod volume that declares ``workdir_pvc``.
-
-        Returns:
-            True only for a caller mount of *volume_name* at ``workdir_pvc_path``
-            (trailing slash ignored) with ``readOnly: true``.
-        """
-        workspace_path = self.workdir_pvc_path.rstrip("/")
-        return any(
-            vm.get("name") == volume_name
-            and (vm.get("mountPath") or "").rstrip("/") == workspace_path
-            and vm.get("readOnly") is True
-            for vm in self.volume_mounts
-        )
+    @property
+    def trainer_code_dir(self) -> str:
+        """Resolve the staged directory through the trainer's actual PVC mount."""
+        if not self.workdir_pvc:
+            return self.code_dir
+        volumes, mounts = self._trainer_volumes()
+        names = {
+            v["name"]
+            for v in volumes
+            if v.get("persistentVolumeClaim", {}).get("claimName") == self.workdir_pvc
+        }
+        for mount in mounts:
+            if mount["name"] in names:
+                if mount.get("subPathExpr"):
+                    raise ValueError("Cannot resolve a dynamic workdir PVC subPathExpr")
+                subpath = mount.get("subPath") or "."
+                relative = PurePosixPath(self._code_subpath).relative_to(subpath)
+                return str(PurePosixPath(mount["mountPath"]) / relative)
+        raise ValueError("Another volume occupies the workdir PVC path")
 
     def get_job_body(self, name: str, command: list[str]) -> dict:
         """Build and return the TrainJob CRD manifest dict."""
@@ -1059,25 +1058,8 @@ class KubeflowExecutor(Executor):
             )
             logger.info("Merged '%s' into job_dir '%s'", self.workdir_local_path, self.job_dir)
 
-        # Sync job_dir to <workdir_pvc_path>/<username>/code on the PVC via a
-        # throw-away data-mover pod.  Scoping to a user subdirectory means we
-        # never clobber other data already on the shared volume.
         self.copy_to_workspace(self.job_dir, self.code_dir, label=job_name)
-
-        # Mount the PVC so the training container can reach code_dir.
-        # If the PVC is already declared (e.g. explicitly by the caller for data),
-        # reuse that existing volume rather than adding a duplicate entry.
-        already_mounted = any(
-            v.get("persistentVolumeClaim", {}).get("claimName") == self.workdir_pvc
-            for v in self.volumes
-        )
-        if not already_mounted:
-            vol_name = "nemo-run-workdir"
-            self.volumes.append(
-                {"name": vol_name, "persistentVolumeClaim": {"claimName": self.workdir_pvc}}
-            )
-            if not any(vm.get("mountPath") == self.workdir_pvc_path for vm in self.volume_mounts):
-                self.volume_mounts.append({"name": vol_name, "mountPath": self.workdir_pvc_path})
+        self.volumes, self.volume_mounts = self._trainer_volumes()
 
     def pull_results(self, job_name: str, dest_dir: Optional[str] = None) -> None:
         """Sync workdir_pvc_path back to a local directory after the job completes.
