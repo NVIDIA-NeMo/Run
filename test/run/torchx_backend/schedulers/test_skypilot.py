@@ -78,6 +78,7 @@ def test_schedule(skypilot_scheduler, mock_app_def, skypilot_executor):
     with (
         mock.patch.object(SkypilotExecutor, "package") as mock_package,
         mock.patch.object(SkypilotExecutor, "launch") as mock_launch,
+        mock.patch.object(SkypilotExecutor, "status", return_value=(None, None)) as mock_status,
     ):
         mock_package.return_value = None
         mock_launch.return_value = (123, MockHandle())
@@ -92,6 +93,7 @@ def test_schedule(skypilot_scheduler, mock_app_def, skypilot_executor):
         assert app_id == "test_session___test_cluster_name___test_role___123"
         mock_package.assert_called_once()
         mock_launch.assert_called_once()
+        mock_status.assert_called_once_with(app_id=app_id)
 
 
 def test_cancel_existing(skypilot_scheduler, skypilot_executor):
