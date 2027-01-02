@@ -295,3 +295,44 @@ def test_log_iter_str(dgx_cloud_scheduler, dgx_cloud_executor):
             )
         )
         assert logs == ["log2\n", "log3"]
+
+
+def test_save_and_get_job_dirs_concurrent_and_targeted(dgx_cloud_executor, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from nemo_run.run.torchx_backend.schedulers.dgxcloud import _get_job_dirs, _save_job_dir
+
+    store = tmp_path / ".dgx_jobs.json"
+    store.write_text("")
+
+    with mock.patch("nemo_run.run.torchx_backend.schedulers.dgxcloud.DGX_JOB_DIRS", str(store)):
+        assert _get_job_dirs() == {}
+
+        def worker(tid: int):
+            for i in range(5):
+                app_id = f"exp_{tid}___role___job_{i}"
+                _save_job_dir(app_id, "RUNNING", dgx_cloud_executor, job_id=f"job_{i}")
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            list(pool.map(worker, range(6)))
+
+        all_jobs = _get_job_dirs()
+        assert len(all_jobs) == 30
+
+        target = "exp_2___role___job_3"
+        one = _get_job_dirs(app_id=target)
+        assert list(one.keys()) == [target]
+        assert isinstance(one[target]["executor"], DGXCloudExecutor)
+        assert _get_job_dirs(app_id="missing") == {}
+
+        # No stray .tmp files left in directory.
+        names = sorted(p.name for p in tmp_path.iterdir())
+        assert names == [".dgx_jobs.json", ".dgx_jobs.json.lock"]
+
+
+def test_unknown_app_id_does_not_raise_in_cancel_or_log_iter(dgx_cloud_scheduler):
+    with mock.patch(
+        "nemo_run.run.torchx_backend.schedulers.dgxcloud._get_job_dirs", return_value={}
+    ):
+        dgx_cloud_scheduler._cancel_existing("exp___role___job_0")
+        assert dgx_cloud_scheduler.log_iter("exp___role___job_0", "role") == [""]

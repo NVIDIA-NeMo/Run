@@ -255,3 +255,31 @@ def test_save_and_get_job_dirs():
             assert loaded_apps[app_id].log_dir == "/tmp/test"
             assert "test_role" in loaded_apps[app_id].role_replicas
             assert loaded_apps[app_id].state == AppState.SUCCEEDED
+
+
+def test_save_job_dir_skips_unchanged_rewrite_and_handles_empty_file(tmp_path):
+    from torchx.schedulers.local_scheduler import _LocalAppDef
+
+    store = tmp_path / ".local_jobs.json"
+    store.write_text("")  # Empty 0-byte file must not raise JSONDecodeError
+
+    with mock.patch("nemo_run.run.torchx_backend.schedulers.local.LOCAL_JOB_DIRS", str(store)):
+        assert _get_job_dirs() == {}
+
+        app_def = _LocalAppDef(id="app_1", log_dir="/tmp/log1")
+        app_def.role_replicas = {"trainer": []}
+        app_def.set_state(AppState.RUNNING)
+        _save_job_dir({"app_1": app_def})
+
+        mtime_before = store.stat().st_mtime_ns
+        _save_job_dir({"app_1": app_def})
+        assert store.stat().st_mtime_ns == mtime_before
+
+        app_def2 = _LocalAppDef(id="app_2", log_dir="/tmp/log2")
+        app_def2.role_replicas = {"eval": []}
+        app_def2.set_state(AppState.SUCCEEDED)
+        _save_job_dir({"app_2": app_def2})
+
+        assert _get_job_dirs(app_id="app_1")["app_1"].state == AppState.RUNNING
+        assert list(_get_job_dirs(app_id="app_1").keys()) == ["app_1"]
+        assert _get_job_dirs(app_id="missing") == {}

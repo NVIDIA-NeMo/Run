@@ -242,3 +242,21 @@ def test_get_job_dirs_file_not_found():
     ):
         result = _get_job_dirs()
         assert result == {}
+
+
+def test_save_job_dir_skips_unchanged_and_targeted_get(tmp_path):
+    store = tmp_path / ".skypilot_jobs.json"
+    store.write_text("")  # Empty file must return {} cleanly
+
+    with mock.patch(
+        "nemo_run.run.torchx_backend.schedulers.skypilot_jobs.SKYPILOT_JOB_DIRS", str(store)
+    ):
+        assert _get_job_dirs() == {}
+        _save_job_dir("app1", "RUNNING")
+        mtime_before = store.stat().st_mtime_ns
+        _save_job_dir("app1", "RUNNING")
+        assert store.stat().st_mtime_ns == mtime_before
+
+        _save_job_dir("app2", "SUCCEEDED")
+        assert _get_job_dirs(app_id="app1") == {"app1": {"job_status": "RUNNING"}}
+        assert _get_job_dirs(app_id="missing") == {}

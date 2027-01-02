@@ -13,12 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import json
 import os
-import shutil
-import tempfile
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, Optional
 
 from torchx.schedulers.api import (
@@ -40,15 +36,11 @@ from nemo_run.config import get_nemorun_home
 from nemo_run.core.execution.base import Executor
 from nemo_run.core.execution.skypilot import _SKYPILOT_AVAILABLE
 from nemo_run.core.execution.skypilot_jobs import SkypilotJobsExecutor
-from nemo_run.run.torchx_backend.schedulers.api import SchedulerMixin
-
-try:
-    import fcntl
-
-    FCNTL_AVAILABLE = True
-except ModuleNotFoundError:
-    fcntl = None
-    FCNTL_AVAILABLE = False
+from nemo_run.run.torchx_backend.schedulers.api import (
+    SchedulerMixin,
+    read_json_job_store,
+    update_json_job_store,
+)
 
 SKYPILOT_STATES = {}
 try:
@@ -74,7 +66,14 @@ except ImportError:
     # suppress import error so we don't crash if skypilot is not installed.
     pass
 
-SKYPILOT_JOB_DIRS = os.path.join(get_nemorun_home(), ".skypilot_jobs.json")
+_DEFAULT_SKYPILOT_JOB_DIRS = os.path.join(get_nemorun_home(), ".skypilot_jobs.json")
+SKYPILOT_JOB_DIRS = _DEFAULT_SKYPILOT_JOB_DIRS
+
+
+def _resolve_job_dirs_path() -> str:
+    if SKYPILOT_JOB_DIRS != _DEFAULT_SKYPILOT_JOB_DIRS:
+        return os.fspath(SKYPILOT_JOB_DIRS)
+    return os.path.join(get_nemorun_home(), ".skypilot_jobs.json")
 
 
 @dataclass
@@ -169,7 +168,7 @@ class SkypilotJobsScheduler(SchedulerMixin, Scheduler[dict[str, str]]):  # type:
         ]
 
         if not task_details:
-            past_apps = _get_job_dirs()
+            past_apps = _get_job_dirs(app_id=app_id)
             if app_id in past_apps and "job_status" in past_apps[app_id]:
                 job_status = ManagedJobStatus[past_apps[app_id]["job_status"]]
                 app_state = SKYPILOT_STATES[job_status]
@@ -212,44 +211,22 @@ def create_scheduler(session_name: str, **kwargs: Any) -> SkypilotJobsScheduler:
 
 
 def _save_job_dir(app_id: str, job_status: str) -> None:
-    original_apps = {}
-    if not os.path.isfile(SKYPILOT_JOB_DIRS):
-        os.makedirs(os.path.dirname(SKYPILOT_JOB_DIRS), exist_ok=True)
-        Path(SKYPILOT_JOB_DIRS).touch()
+    app = {
+        "job_status": job_status,
+    }
 
-    with open(SKYPILOT_JOB_DIRS, "r+") as f:
-        if FCNTL_AVAILABLE:
-            assert fcntl
-            fcntl.flock(f, fcntl.LOCK_EX)
+    def _update(original_apps: dict[str, Any]) -> bool:
+        if original_apps.get(app_id) == app:
+            return False
+        original_apps[app_id] = app
+        return True
 
-        try:
-            try:
-                original_apps = json.load(f)
-            except Exception:
-                original_apps = {}
-
-            app = {
-                "job_status": job_status,
-            }
-            original_apps[app_id] = app
-
-            with tempfile.NamedTemporaryFile(mode="w+") as fp:
-                json.dump(original_apps, fp)
-                fp.flush()
-
-                shutil.copy(fp.name, SKYPILOT_JOB_DIRS)
-                fp.close()
-        finally:
-            if FCNTL_AVAILABLE:
-                assert fcntl
-                fcntl.flock(f, fcntl.LOCK_UN)
+    update_json_job_store(_resolve_job_dirs_path(), _update)
 
 
-def _get_job_dirs() -> dict[str, dict[str, str]]:
-    try:
-        with open(SKYPILOT_JOB_DIRS, "r") as f:
-            apps: dict[str, dict[str, str]] = json.load(f)
-    except FileNotFoundError:
-        return {}
-
+def _get_job_dirs(app_id: Optional[str] = None) -> dict[str, dict[str, str]]:
+    apps: dict[str, dict[str, str]] = read_json_job_store(_resolve_job_dirs_path())
+    if app_id is not None:
+        entry = apps.get(app_id)
+        return {app_id: entry} if entry is not None else {}
     return apps
