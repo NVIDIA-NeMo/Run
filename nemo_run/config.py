@@ -23,8 +23,19 @@ import re
 import sys
 import typing
 from pathlib import Path
-from types import MappingProxyType
-from typing import Any, Callable, Generic, Iterable, Optional, Type, TypeVar, Union, get_args
+from types import MappingProxyType, UnionType
+from typing import (
+    Any,
+    Callable,
+    Generic,
+    Iterable,
+    Optional,
+    Type,
+    TypeVar,
+    Union,
+    get_args,
+    get_origin,
+)
 
 import fiddle as fdl
 import fiddle._src.experimental.dataclasses as fdl_dc
@@ -43,7 +54,8 @@ ReturnType = TypeVar("ReturnType")
 _T = TypeVar("_T")
 _BuildableT = TypeVar("_BuildableT", bound=fdl.Buildable)
 
-RECURSIVE_TYPES = (typing.Union, typing.Optional)
+RECURSIVE_TYPES = (Union, Optional, UnionType)
+_TRAVERSABLE_TYPES = (fdl.Config, fdl.Partial, dict, list, tuple, set)
 _NEMORUN_HOME = os.environ.get("NEMORUN_HOME", os.path.expanduser("~/.nemo_run"))
 RUNDIR_NAME = "nemo_run"
 RUNDIR_SPECIAL_NAME = "/$nemo_run"
@@ -106,40 +118,63 @@ def get_type_namespace(typ: Type | Callable) -> str:
     return f"{module}.{_name}"
 
 
-def get_underlying_types(type_hint: typing.Any) -> typing.Set[typing.Type]:
-    if isinstance(type_hint, typing._GenericAlias):  # type: ignore
-        if str(type_hint).startswith("typing.Annotated"):
-            origin = type_hint.__origin__
-            if hasattr(origin, "__origin__"):
-                origin = origin.__origin__
-        else:
-            origin = type_hint.__origin__
-        if origin in RECURSIVE_TYPES:
-            types = set()
-            for arg in type_hint.__args__:
-                types.update(get_underlying_types(arg))
-            return types
+def _safe_get_type_hints(obj: Any) -> dict[str, Any]:
+    try:
+        return typing.get_type_hints(obj, include_extras=True)
+    except Exception:
+        return {}
+
+
+def get_underlying_types(type_hint: typing.Any) -> set[Type]:
+    origin = get_origin(type_hint)
+    if origin is Annotated:
+        args = get_args(type_hint)
+        if args:
+            return get_underlying_types(args[0])
+    elif origin in (Union, UnionType):
+        types_found: set[Type] = set()
+        for arg in get_args(type_hint):
+            types_found.update(get_underlying_types(arg))
+        return types_found
     return {type_hint}
 
 
-def from_dict(raw_data: dict | list | str | float | int | bool, cls: Type[_T]) -> _T:
-    if isinstance(raw_data, dict):
-        underlying_types = get_underlying_types(cls)
-        underlying_types = [tp for tp in underlying_types if tp is not type(None)]
+def from_dict(raw_data: dict | list | str | float | int | bool | None, cls: Type[_T]) -> _T:
+    if raw_data is None:
+        return None  # type: ignore
+
+    underlying_types = [tp for tp in get_underlying_types(cls) if tp is not type(None)]
+    if isinstance(raw_data, (dict, list)):
         assert len(underlying_types) == 1, (
             f"Unable to load {cls}. Nested union types are not currently supported."
         )
         cls = underlying_types[0]  # type: ignore
 
-    if dataclasses.is_dataclass(cls):
+    if dataclasses.is_dataclass(cls) and isinstance(cls, type) and isinstance(raw_data, dict):
+        type_hints = _safe_get_type_hints(cls)
         fields_dict = {
-            f.name: from_dict(raw_data.get(f.name), f.type)  # type: ignore
+            f.name: from_dict(raw_data.get(f.name), type_hints.get(f.name, f.type))  # type: ignore
             for f in dataclasses.fields(cls)
             if f.init
         }
         return cls(**fields_dict)  # type: ignore
+    elif isinstance(raw_data, dict) and get_origin(cls) is dict:
+        args = get_args(cls)
+        val_type = args[1] if len(args) == 2 else Any
+        return {k: from_dict(v, val_type) for k, v in raw_data.items()}  # type: ignore
     elif isinstance(raw_data, list):
-        return [from_dict(item, cls.__args__[0]) for item in raw_data]  # type: ignore
+        origin = get_origin(cls)
+        args = get_args(cls)
+        if origin is list and args:
+            return [from_dict(item, args[0]) for item in raw_data]  # type: ignore
+        if origin is tuple and args:
+            if len(args) == 2 and args[1] is Ellipsis:
+                return tuple(from_dict(item, args[0]) for item in raw_data)  # type: ignore
+            if len(args) == len(raw_data):
+                return tuple(from_dict(item, t) for item, t in zip(raw_data, args))  # type: ignore
+        if hasattr(cls, "__args__") and cls.__args__:  # type: ignore
+            return [from_dict(item, cls.__args__[0]) for item in raw_data]  # type: ignore
+        return raw_data  # type: ignore
     else:
         return raw_data  # type: ignore
 
@@ -325,7 +360,7 @@ class Partial(Generic[_T], fdl.Partial[_T], _CloneAndFNMixin, _VisualizeMixin):
         new_kwargs = kwargs
         if bind_args and not isinstance(fn_or_cls, fdl.Buildable):
             try:
-                new_kwargs = _bind_args(fn_or_cls, **kwargs)
+                new_kwargs = _bind_args(fn_or_cls, *args, **kwargs)
             except Exception:
                 new_kwargs = kwargs
 
@@ -570,9 +605,7 @@ def _construct_args(
     kwargs: dict[str, fdl.Config | str | Callable],
 ):
     final_args = {}
-
-    primitive = [str, float, int, bool, bytes]
-    primitive.extend([Optional[t] for t in primitive])
+    type_hints = _safe_get_type_hints(fn_or_cls)
 
     for name, parameter in params.items():
         arg = kwargs.get(name, None)
@@ -585,13 +618,17 @@ def _construct_args(
                 )
             else:
                 final_args[name] = arg
-        elif str(parameter.annotation).startswith("typing.Annotated"):
-            args = get_args(parameter.annotation)
-            if str(args[0]).startswith("typing.Optional") and len(args) > 1:
-                cfg_type = get_args(args[0])[0]
-                buildable = args[1].__origin__
-                if issubclass(buildable, fdl.Buildable):
-                    final_args[name] = buildable(cfg_type)
+        else:
+            annotation = type_hints.get(name, parameter.annotation)
+            if get_origin(annotation) is Annotated:
+                args = get_args(annotation)
+                if len(args) > 1 and get_origin(args[0]) in (Union, UnionType):
+                    inner_args = get_args(args[0])
+                    non_none = [t for t in inner_args if t is not type(None)]
+                    if type(None) in inner_args and len(non_none) == 1:
+                        buildable = getattr(args[1], "__origin__", None)
+                        if isinstance(buildable, type) and issubclass(buildable, fdl.Buildable):
+                            final_args[name] = buildable(non_none[0])
 
     return final_args
 
@@ -599,19 +636,68 @@ def _construct_args(
 ConfigT = TypeVar("ConfigT", Config, Partial)
 
 
-def _try_set_all(config: _BuildableT, _walk: bool = False, **kwargs) -> _BuildableT:
-    for key, val in kwargs.items():
-        if hasattr(config, key):
-            _val = val(config) if _walk else val
-            setattr(config, key, _val)
+def _collect_child_configs(value: Any, out: list[fdl.Config | fdl.Partial]) -> None:
+    if isinstance(value, (fdl.Config, fdl.Partial)):
+        out.append(value)
+    elif isinstance(value, dict):
+        for item in value.values():
+            if isinstance(item, _TRAVERSABLE_TYPES):
+                _collect_child_configs(item, out)
+    elif isinstance(value, (list, tuple, set)):
+        for item in value:
+            if isinstance(item, _TRAVERSABLE_TYPES):
+                _collect_child_configs(item, out)
 
-    for attr_name in dir(config):
-        try:
-            if hasattr(config, attr_name):
-                attr = getattr(config, attr_name)
-                if isinstance(attr, (fdl.Config, fdl.Partial)):
-                    _try_set_all(attr, _walk=_walk, **kwargs)
-        except ValueError:
-            pass
+
+_POSITIONAL_ONLY_KINDS = (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.VAR_POSITIONAL)
+
+
+def _has_config_attr(node: fdl.Config | fdl.Partial, name: str) -> bool:
+    """Check whether *name* is readable/settable on *node* without formatting repr(node)."""
+    node_dict = object.__getattribute__(node, "__dict__")
+    arguments = node_dict.get("__arguments__")
+    if arguments is None:
+        return False
+    if name in arguments:
+        return True
+    sig_info = node_dict.get("__signature_info__")
+    param = sig_info.parameters.get(name) if sig_info is not None else None
+    if param is None or param.kind in _POSITIONAL_ONLY_KINDS:
+        return False
+    try:
+        getattr(node, name)
+        return True
+    except (AttributeError, ValueError, RecursionError):
+        return False
+
+
+def _try_set_all(config: _BuildableT, _walk: bool = False, **kwargs) -> _BuildableT:
+    visited: set[int] = set()
+    stack: list[fdl.Config | fdl.Partial] = [config]
+    child_configs: list[fdl.Config | fdl.Partial] = []
+
+    while stack:
+        node = stack.pop()
+        node_id = id(node)
+        if node_id in visited:
+            continue
+        visited.add(node_id)
+
+        arguments = object.__getattribute__(node, "__dict__").get("__arguments__")
+        if arguments is None:
+            continue
+
+        for key, val in kwargs.items():
+            if _has_config_attr(node, key):
+                _val = val(node) if _walk else val
+                setattr(node, key, _val)
+
+        child_configs.clear()
+        for attr_val in arguments.values():
+            if isinstance(attr_val, _TRAVERSABLE_TYPES):
+                _collect_child_configs(attr_val, child_configs)
+        for child in reversed(child_configs):
+            if id(child) not in visited:
+                stack.append(child)
 
     return config
