@@ -25,10 +25,11 @@ from typing_extensions import Annotated
 import nemo_run as run
 from nemo_run.config import (
     OptionalDefaultConfig,
+    OptionalDefaultPartial,
     Script,
     from_dict,
-    set_value,
     get_underlying_types,
+    set_value,
 )
 from nemo_run.exceptions import SetValueError
 
@@ -486,3 +487,100 @@ class TestGetUnderlyingTypes:
             str,
             type(None),
         }
+
+    def test_pep604_union_and_annotated_types(self):
+        assert get_underlying_types(int | None) == {int, type(None)}
+        assert get_underlying_types(str | int) == {str, int}
+        assert get_underlying_types(Annotated[int | None, "meta"]) == {int, type(None)}
+        assert get_underlying_types(Annotated[int | str, "meta"] | None) == {
+            int,
+            str,
+            type(None),
+        }
+
+    def test_from_dict_pep604_optional_and_containers(self):
+        @dataclass
+        class Pep604Holder:
+            item: Data | None = None
+            items: list[Data] | None = None
+            mapping: dict[str, Data] | None = None
+
+        raw = {
+            "item": {"name": "a", "value": 1},
+            "items": [{"name": "b", "value": 2}, None],
+            "mapping": {"k": {"name": "c", "value": 3}},
+        }
+        out = from_dict(raw, Pep604Holder)
+        assert out.item == Data(name="a", value=1)
+        assert out.items == [Data(name="b", value=2), None]
+        assert out.mapping == {"k": Data(name="c", value=3)}
+
+
+class TestWalkBroadcastAndPartialArgs:
+    def test_walk_and_broadcast_visit_shared_dag_once(self):
+        def pair(a: DummyModel, b: DummyModel):
+            return a, b
+
+        shared = run.Config(DummyModel, hidden=64, seq_length=16)
+        mid = run.Config(pair, a=shared, b=shared)
+        top = run.Config(pair, a=mid, b=mid)
+
+        updated = top.clone().walk(seq_length=lambda cfg: cfg.seq_length * 2)
+        assert updated.a.a.seq_length == 32
+        assert updated.a.b is updated.a.a
+        assert updated.b.a is updated.a.a
+
+        bcast = top.clone().broadcast(hidden=128)
+        assert bcast.a.a.hidden == 128
+
+    def test_walk_and_broadcast_handle_cycles(self):
+        def pair(a: DummyModel, b: object):
+            return a, b
+
+        leaf = run.Config(DummyModel, hidden=32, seq_length=8)
+        cyc = run.Config(pair, a=leaf, b=None)
+        cyc.b = cyc
+
+        cyc.walk(hidden=lambda cfg: cfg.hidden + 4)
+        assert cyc.a.hidden == 36
+
+    def test_walk_and_broadcast_traverse_list_tuple_and_dict_containers(self):
+        @dataclass
+        class Container:
+            items: list[DummyModel]
+            pair: tuple[DummyModel, DummyModel]
+            named: dict[str, DummyModel]
+
+        cfg = run.Config(
+            Container,
+            items=[run.Config(DummyModel, hidden=10, seq_length=5)],
+            pair=(run.Config(DummyModel, hidden=20, seq_length=6),),
+            named={"enc": run.Config(DummyModel, hidden=30, seq_length=7)},
+        )
+        updated = cfg.clone().walk(
+            hidden=lambda c: c.hidden + 1,
+            seq_length=lambda c: c.seq_length * 2,
+        )
+        assert updated.items[0].hidden == 11
+        assert updated.items[0].seq_length == 10
+        assert updated.pair[0].hidden == 21
+        assert updated.pair[0].seq_length == 12
+        assert updated.named["enc"].hidden == 31
+        assert updated.named["enc"].seq_length == 14
+
+    def test_partial_preserves_positional_args_with_default_optional_and_dataclass(self):
+        def fn_with_pos(prefix: str, opt: OptionalDefaultPartial[Optimizer] = None):
+            return prefix, opt
+
+        partial = run.Partial(fn_with_pos, "hello")
+        assert isinstance(partial.opt, run.Partial)
+        built_opt = fdl.build(partial.opt)()
+        assert built_opt == Optimizer()
+
+    def test_construct_args_supports_pep604_optional_default_partial(self):
+        def fn_pep604(opt: Annotated[Optimizer | None, run.Partial[Optimizer]] = None):
+            return opt
+
+        partial = run.Partial(fn_pep604)
+        assert isinstance(partial.opt, run.Partial)
+        assert fdl.build(partial.opt)() == Optimizer()
