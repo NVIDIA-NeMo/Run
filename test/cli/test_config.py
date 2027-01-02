@@ -418,3 +418,54 @@ class TestConfigSerializer:
         file_path = tmp_path / "data.yaml"
         with pytest.raises(ValueError, match="Unsupported format: xml"):
             serializer.dump_dict(sample_dict, file_path, format="xml")
+
+    def test_direct_json_toml_stream_and_shared_dag(self, serializer, sample_partial):
+        import io
+
+        shared = Partial(dummy_func, x=2.5, y=False)
+        child = Config(DummyClass, a=2, b="copy", c=shared)
+        dag_cfg = Config(DummyClass, a=1, b=child, c=shared)
+
+        json_buf = io.StringIO()
+        assert serializer.serialize_json(dag_cfg, stream=json_buf) is None
+        loaded_json = serializer.deserialize_json(json_buf.getvalue())
+        assert loaded_json.a == 1
+        assert loaded_json.b.a == 2
+        assert loaded_json.b.c.x == 2.5
+        assert loaded_json.c.x == 2.5
+
+        toml_buf = io.StringIO()
+        assert serializer.serialize_toml(dag_cfg, stream=toml_buf) is None
+        loaded_toml = serializer.deserialize_toml(toml_buf.getvalue())
+        assert loaded_toml.a == 1
+        assert loaded_toml.b.c.x == 2.5
+        assert loaded_toml.c.x == 2.5
+
+    def test_serialize_callable_and_class_targets(self, serializer):
+        cfg = Config(DummyClass, a=7, b=DummyClass, c=dummy_func)
+        for fmt, loader in [
+            ("yaml", yaml.safe_load),
+            ("json", json.loads),
+            ("toml", toml.loads),
+        ]:
+            serialized = getattr(serializer, f"serialize_{fmt}")(cfg)
+            parsed = loader(serialized)
+            assert parsed["b"] == {"_target_": "test.cli.test_config.DummyClass", "_call_": False}
+            assert parsed["c"] == {"_target_": "test.cli.test_config.dummy_func", "_call_": False}
+
+    def test_circular_reference_raises_value_error(self, serializer):
+        cfg = Config(DummyClass, a=1)
+        cfg.c = cfg
+        for method in (
+            serializer.serialize_yaml,
+            serializer.serialize_json,
+            serializer.serialize_toml,
+        ):
+            with pytest.raises(ValueError, match="Circular reference"):
+                method(cfg)
+
+    def test_missing_target_raises_value_error(self, serializer):
+        with pytest.raises(ValueError, match="Missing '_target_'"):
+            serializer.deserialize_json('{"a": 1}')
+        with pytest.raises(ValueError, match="Missing '_target_'"):
+            serializer.deserialize_toml("a = 1\n")
