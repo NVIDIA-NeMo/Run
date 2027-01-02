@@ -241,6 +241,64 @@ def test_package_torchrun(mock_executor):
         )
 
 
+def test_package_torchrun_rdzv_conf(mock_executor):
+    mock_executor.get_launcher = lambda: Torchrun(
+        rdzv_conf={"join_timeout": 1800, "read_timeout": 120, "is_host": False}
+    )
+    app_def = package(
+        name="test",
+        fn_or_script=Script(path="test.py"),
+        executor=mock_executor,
+    )
+    args = app_def.roles[0].args
+    idx = args.index("--rdzv-conf")
+    assert args[idx + 1] == "join_timeout=1800,read_timeout=120,is_host=false"
+    # The conf sits with the other rendezvous flags, before the script.
+    assert idx == args.index("--rdzv-id") + 2
+    assert args.index("--rdzv-conf") < args.index("test.py")
+
+
+def test_package_torchrun_without_rdzv_conf(mock_executor):
+    mock_executor.get_launcher = lambda: Torchrun()
+    app_def = package(
+        name="test",
+        fn_or_script=Script(path="test.py"),
+        executor=mock_executor,
+    )
+    assert "--rdzv-conf" not in app_def.roles[0].args
+
+
+@pytest.mark.parametrize(
+    "rdzv_conf",
+    [{"bad=key": 1}, {"bad,key": 1}, {"": 1}, {"key": "a,b"}],
+)
+def test_package_torchrun_rejects_invalid_rdzv_conf(mock_executor, rdzv_conf):
+    mock_executor.get_launcher = lambda: Torchrun(rdzv_conf=rdzv_conf)
+    with pytest.raises(ValueError, match="rdzv_conf"):
+        package(
+            name="test",
+            fn_or_script=Script(path="test.py"),
+            executor=mock_executor,
+        )
+
+
+def test_package_fault_tolerance_rdzv_conf(mock_executor):
+    mock_executor.get_launcher = lambda: FaultTolerance(
+        rdzv_backend="etcd",
+        rdzv_port=2379,
+        rdzv_conf={"join_timeout": 900},
+    )
+    app_def = package(
+        name="test",
+        fn_or_script=Script(path="test.py"),
+        executor=mock_executor,
+    )
+    role = app_def.roles[0]
+    assert role.entrypoint == "ft_launcher"
+    args = role.args
+    assert args[args.index("--rdzv-conf") + 1] == "join_timeout=900"
+
+
 def test_package_fault_tolerance(mock_executor):
     mock_executor.get_launcher = lambda: FaultTolerance(
         rdzv_backend="etcd",

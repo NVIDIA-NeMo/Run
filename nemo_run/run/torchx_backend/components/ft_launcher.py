@@ -15,7 +15,7 @@
 
 import logging
 import shlex
-from typing import Optional
+from typing import Any, Optional
 
 import torchx
 import torchx.specs as specs
@@ -44,6 +44,7 @@ def ft_launcher(
     rdzv_port: int = 49450,
     rdzv_backend: str = "c10d",
     rdzv_id: Optional[int] = None,
+    rdzv_conf: Optional[dict[str, Any]] = None,
     mounts: Optional[list[str]] = None,
     debug: bool = False,
     workload_check_interval: Optional[float] = None,
@@ -70,6 +71,7 @@ def ft_launcher(
         rdzv_backend=rdzv_backend,
         rdzv_port=rdzv_port,
         rdzv_id=rdzv_id,
+        rdzv_conf=rdzv_conf,
         env=env,
         mounts=mounts,
         debug=debug,
