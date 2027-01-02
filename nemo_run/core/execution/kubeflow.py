@@ -131,6 +131,9 @@ class KubeflowExecutor(Executor):
                 "kubernetes package is required for KubeflowExecutor. "
                 "Install it with: pip install nemo-run[kubeflow]"
             )
+        # package() may append an implicit workspace. Keep caller-owned lists intact.
+        self.volumes = list(self.volumes)
+        self.volume_mounts = list(self.volume_mounts)
         self._load_kube_clients()
 
     def _load_kube_clients(self) -> None:
@@ -242,8 +245,8 @@ class KubeflowExecutor(Executor):
             resources["requests"] = requests
         return resources
 
-    def _trainer_volumes(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        """Return the trainer pod's volumes and the ``node`` container's volumeMounts.
+    def _trainer_volumes(self) -> tuple[list[dict[str, Any]], Optional[dict[str, Any]]]:
+        """Return the trainer pod's volumes and the optional Run-managed code mount.
 
         When ``workdir_pvc`` is set, the job's code directory on the PVC is
         mounted at ``/nemo_run`` via ``subPath`` so pod-side ``/nemo_run/...``
@@ -256,30 +259,17 @@ class KubeflowExecutor(Executor):
         rundir = f"/{RUNDIR_NAME}"
         mount_paths = {(vm.get("mountPath") or "").rstrip("/") for vm in self.volume_mounts}
         if not self.workdir_pvc or rundir in mount_paths:
-            return list(self.volumes), list(self.volume_mounts)
+            return list(self.volumes), None
         volumes, volume_name = with_pvc_volume(self.volumes, self.workdir_pvc)
+        if "containers" in self.pod_spec_overrides:
+            return volumes, None
         code_mount = {"name": volume_name, "mountPath": rundir, "subPath": self._code_subpath}
-        if self._workspace_mount_is_read_only(volume_name):
-            code_mount["readOnly"] = True
-        return volumes, [*self.volume_mounts, code_mount]
-
-    def _workspace_mount_is_read_only(self, volume_name: str) -> bool:
-        """Whether the caller mounts *volume_name* read-only at ``workdir_pvc_path``.
-
-        Args:
-            volume_name: Name of the pod volume that declares ``workdir_pvc``.
-
-        Returns:
-            True only for a caller mount of *volume_name* at ``workdir_pvc_path``
-            (trailing slash ignored) with ``readOnly: true``.
-        """
-        workspace_path = self.workdir_pvc_path.rstrip("/")
-        return any(
-            vm.get("name") == volume_name
-            and (vm.get("mountPath") or "").rstrip("/") == workspace_path
-            and vm.get("readOnly") is True
+        if any(
+            vm.get("name") == volume_name and vm.get("readOnly") is True
             for vm in self.volume_mounts
-        )
+        ):
+            code_mount["readOnly"] = True
+        return volumes, code_mount
 
     def get_job_body(self, name: str, command: list[str]) -> dict:
         """Build and return the TrainJob CRD manifest dict."""
@@ -299,8 +289,11 @@ class KubeflowExecutor(Executor):
 
         # TrainJob uses podTemplateOverrides for pod-level config (volumes, tolerations,
         # affinity, imagePullSecrets, etc.) rather than embedding them in the pod spec.
-        # All native fields are merged into a single override entry targeting "node".
-        volumes, volume_mounts = self._trainer_volumes()
+        volumes, code_mount = self._trainer_volumes()
+        volume_mounts = list(self.volume_mounts)
+        if code_mount and not any(vm.get("name") == code_mount["name"] for vm in volume_mounts):
+            volume_mounts.append(code_mount)
+            code_mount = None
         pod_spec_override: dict[str, Any] = {}
         if volumes:
             pod_spec_override["volumes"] = volumes
@@ -335,6 +328,13 @@ class KubeflowExecutor(Executor):
             if pod_meta:
                 override_entry["metadata"] = pod_meta
             spec["podTemplateOverrides"] = [override_entry]
+            if code_mount:
+                # Trainer v2.1.0 requires unique mount names per override, but merges
+                # successive node overrides by mountPath, so both paths use one PVC.
+                node = {"name": "node", "volumeMounts": [code_mount]}
+                spec["podTemplateOverrides"].append(
+                    {"targetJobs": [{"name": "node"}], "spec": {"containers": [node]}}
+                )
         spec.update(self.spec_kwargs)
 
         metadata: dict[str, Any] = {"name": name, "namespace": self.namespace}

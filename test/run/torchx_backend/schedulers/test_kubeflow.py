@@ -13,6 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import shlex
+import shutil
+import subprocess
+import sys
+from pathlib import Path
 from unittest import mock
 from unittest.mock import MagicMock, patch
 
@@ -20,7 +25,10 @@ import pytest
 from torchx.schedulers.api import AppDryRunInfo
 from torchx.specs import AppDef, AppState, Role
 
+from nemo_run.config import Script
 from nemo_run.core.execution.kubeflow import KubeflowExecutor, KubeflowJobState
+from nemo_run.core.execution.launcher import Torchrun
+from nemo_run.run.torchx_backend.packaging import package
 from nemo_run.run.torchx_backend.schedulers.kubeflow import (
     KUBEFLOW_STATES,
     KubeflowScheduler,
@@ -359,6 +367,86 @@ def test_submit_dryrun_with_workdir_pvc_no_local_path(scheduler, mock_app_def, m
 
     mock_mat.assert_called_once()
     assert dryrun_info.request.cmd == ["/bin/bash", f"{e.code_dir}/launch.sh"]
+
+
+def test_torchrun_hydra_workspace_paths(scheduler, executor, tmp_path):
+    local = tmp_path / "source"
+    executor.workdir_local_path = str(local)
+    executor.workdir_pvc = "model-cache"
+    executor.workdir_pvc_path = "/nemo-workspace"
+    executor.launcher = Torchrun()
+    script = Script(
+        path=f"{local}/train.py",
+        entrypoint="python",
+        args=[f'data.path="{local}/train data"', f'data.files=["{local}/a","{local}/b"]'],
+    )
+    app = package("train", script, executor, serialize_metadata_for_scripts=False)
+    req = scheduler._submit_dryrun(app, executor).request
+    code = executor.code_dir
+    assert req.cmd == ["/bin/bash", f"{code}/launch.sh"]
+    launch = (tmp_path / "launch.sh").read_text()
+    command = next(line for line in launch.splitlines() if line.startswith("torchrun "))
+    assert shlex.split(command)[-3:] == [
+        f"{code}/train.py",
+        f'data.path="{code}/train data"',
+        f'data.files=["{code}/a","{code}/b"]',
+    ]
+
+
+def test_torchrun_inline_script_reads_staged_file(scheduler, executor, tmp_path):
+    executor.workdir_pvc = "model-cache"
+    executor.workdir_pvc_path = "/nemo-workspace"
+    executor.launcher = Torchrun()
+    job = tmp_path / "job"
+    executor.job_dir = str(job)
+    script = Script(inline="python /nemo_run/train.py")
+    app = package("train", script, executor, serialize_metadata_for_scripts=False)
+    req = scheduler._submit_dryrun(app, executor).request
+    (job / "train.py").write_text(
+        'from pathlib import Path\nprint(Path(__file__).with_name("input.txt").read_text())\n'
+    )
+    (job / "input.txt").write_text("staged input")
+    pvc = tmp_path / "pvc"
+
+    def stage(src, dest, label):
+        shutil.copytree(src, pvc / Path(dest).relative_to("/nemo-workspace"))
+
+    with patch.object(executor, "copy_to_workspace", side_effect=stage):
+        executor.package(executor.packager, executor.job_name)
+    body = executor.get_job_body("train", req.cmd)
+    workspace, code = body["spec"]["podTemplateOverrides"]
+    root = workspace["spec"]["containers"][0]["volumeMounts"][0]
+    mount = code["spec"]["containers"][0]["volumeMounts"][0]
+    assert root["name"] == mount["name"]
+    launch = pvc / Path(req.cmd[1]).relative_to(root["mountPath"])
+    command = next(line for line in launch.read_text().splitlines() if line.startswith("torchrun "))
+    assert shlex.split(command)[-2:] == ["--no-python", "/nemo_run/scripts/train.sh"]
+
+    # Simulate the scoped mount in a child shell. Only run the staged test files.
+    assert mount["mountPath"] == "/nemo_run"
+    staged = pvc / mount["subPath"]
+    assert staged == launch.parent
+    simulate = """
+        python() {
+            [[ "$1" == /nemo_run/train.py ]] || return 1
+            "$interpreter" "$staged/train.py"
+        }
+        torchrun() {
+            [[ "${!#}" == /nemo_run/scripts/train.sh ]] || return 1
+            source "$staged/scripts/train.sh"
+        }
+        interpreter=$1
+        staged=$2
+        source "$staged/launch.sh"
+    """
+    result = subprocess.run(
+        ["bash", "-c", simulate, "test", sys.executable, str(staged)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "staged input" in result.stdout.splitlines()
 
 
 # ── schedule: raises when no job_name returned ────────────────────────────────
