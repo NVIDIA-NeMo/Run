@@ -13,6 +13,7 @@
 #SBATCH --open-mode=append
 #SBATCH --output=/tmp/test_jobs/test-ray-het-cluster/logs/sbatch_test_account-account.test-ray-het-cluster_%j.out
 #SBATCH --partition=gpu
+#SBATCH --requeue
 #SBATCH --time=01:00:00
 #SBATCH hetjob
 #SBATCH --account=test_account
@@ -24,6 +25,7 @@
 #SBATCH --open-mode=append
 #SBATCH --output=/tmp/test_jobs/test-ray-het-cluster/logs/sbatch_test_account-account.test-ray-het-cluster_%j.out
 #SBATCH --partition=gpu
+#SBATCH --requeue
 #SBATCH --time=01:00:00
 #SBATCH hetjob
 #SBATCH --account=test_account
@@ -35,6 +37,7 @@
 #SBATCH --open-mode=append
 #SBATCH --output=/tmp/test_jobs/test-ray-het-cluster/logs/sbatch_test_account-account.test-ray-het-cluster_%j.out
 #SBATCH --partition=gpu
+#SBATCH --requeue
 #SBATCH --time=01:00:00
 
 set -eoux pipefail

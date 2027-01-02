@@ -12,6 +12,7 @@
 #SBATCH --open-mode=append
 #SBATCH --output=/lustre/fsw/projects/research/jobs/multi-node-training/logs/sbatch_research_account-account.multi-node-training_%j.out
 #SBATCH --partition=gpu_partition
+#SBATCH --requeue
 #SBATCH --time=02:30:00
 
 set -eoux pipefail

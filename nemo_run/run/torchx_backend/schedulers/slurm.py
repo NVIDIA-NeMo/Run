@@ -145,7 +145,7 @@ class SlurmTunnelScheduler(SchedulerMixin, SlurmScheduler):  # type: ignore
                 ray_template_dir = os.path.dirname(os.path.abspath(executor.ray_template))
             req = SlurmRayRequest(
                 name=app.roles[0].name,
-                launch_cmd=["sbatch", "--requeue", "--parsable"],
+                launch_cmd=["sbatch", "--parsable"],
                 command=" ".join(command),
                 cluster_dir=os.path.join(executor.tunnel.job_dir, Path(job_dir).name, "ray"),
                 template_name=ray_template_name,
@@ -177,7 +177,7 @@ class SlurmTunnelScheduler(SchedulerMixin, SlurmScheduler):  # type: ignore
                 jobs.append(role.name)
                 envs |= role.env
 
-            cmd = ["sbatch", "--requeue", "--parsable"]
+            cmd = ["sbatch", "--parsable"]
             req = SlurmBatchRequest(
                 launch_cmd=cmd,
                 jobs=jobs,
@@ -250,7 +250,7 @@ class SlurmTunnelScheduler(SchedulerMixin, SlurmScheduler):  # type: ignore
         dst_path = os.path.join(self.tunnel.job_dir, f"{slurm_executor.job_name}_sbatch.sh")
 
         if slurm_executor.dependencies:
-            cmd = ["sbatch", "--requeue", "--parsable"]
+            cmd = ["sbatch", "--parsable"]
             slurm_deps = slurm_executor.parse_deps()
             cmd.append(f"--dependency={slurm_executor.dependency_type}:{':'.join(slurm_deps)}")
             req.launch_cmd = cmd
