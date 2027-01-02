@@ -103,3 +103,90 @@ def test_package_with_multi_include_pattern_rel_path(tmpdir):
         )
         assert cmp.left_list == cmp.right_list
         assert not cmp.diff_files
+
+
+def test_pattern_packager_does_not_mutate_fields(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "a.txt").write_text("alpha")
+    job_dir = tmp_path / "job"
+    job_dir.mkdir()
+
+    packager = PatternPackager(include_pattern=str(source / "*.txt"), relative_path=str(source))
+    assert isinstance(packager.include_pattern, str)
+    assert isinstance(packager.relative_path, str)
+
+    output = packager.package(source, str(job_dir), "immut")
+    assert isinstance(packager.include_pattern, str)
+    assert isinstance(packager.relative_path, str)
+    with tarfile.open(output, "r:gz") as archive:
+        assert archive.getnames() == ["a.txt"]
+
+
+def test_pattern_packager_spaces_in_source_and_recursive_glob(tmp_path):
+    source = tmp_path / "my source dir"
+    sub = source / "sub dir"
+    nested = sub / "nested"
+    nested.mkdir(parents=True)
+    (sub / "file 1.txt").write_text("one")
+    (nested / "file 2.txt").write_text("two")
+    job_dir = tmp_path / "job dir"
+    job_dir.mkdir()
+
+    packager = PatternPackager(include_pattern=f"{sub}/**", relative_path=str(source))
+    output = packager.package(source, str(job_dir), "globbed")
+
+    with tarfile.open(output, "r:gz") as archive:
+        names = sorted(archive.getnames())
+        assert names == ["sub dir/file 1.txt", "sub dir/nested/file 2.txt"]
+        assert archive.extractfile("sub dir/file 1.txt").read() == b"one"
+        assert archive.extractfile("sub dir/nested/file 2.txt").read() == b"two"
+
+
+def test_pattern_packager_empty_directory_and_empty_pattern(tmp_path):
+    source = tmp_path / "empty_src"
+    source.mkdir()
+    job_dir = tmp_path / "job"
+    job_dir.mkdir()
+
+    p1 = PatternPackager(include_pattern=str(source / "*"), relative_path=str(source))
+    with pytest.raises(FileNotFoundError):
+        p1.package(source, str(job_dir), "no_match")
+    assert list(job_dir.iterdir()) == []
+
+    p2 = PatternPackager(include_pattern=str(source), relative_path=str(source))
+    out2 = p2.package(source, str(job_dir), "empty_dir")
+    with tarfile.open(out2, "r:gz") as archive:
+        assert archive.getmembers() == []
+
+    p3 = PatternPackager(include_pattern="", relative_path=str(source))
+    out3 = p3.package(source, str(job_dir), "empty_pat")
+    with tarfile.open(out3, "r:gz") as archive:
+        assert archive.getmembers() == []
+
+
+def test_pattern_packager_many_distinct_relative_paths_fallback(tmp_path):
+    num_groups = 70
+    rel_dirs = []
+    for i in range(num_groups):
+        d = tmp_path / f"dir_{i:03d}"
+        d.mkdir()
+        (d / f"f_{i:03d}.txt").write_text(f"content-{i}")
+        rel_dirs.append(str(d))
+
+    job_dir = tmp_path / "job"
+    job_dir.mkdir()
+    packager = PatternPackager(
+        include_pattern=[str(Path(d) / "*") for d in rel_dirs],
+        relative_path=rel_dirs,
+    )
+    output = packager.package(tmp_path, str(job_dir), "many_groups")
+
+    with tarfile.open(output, "r:gz") as archive:
+        members = {
+            m.name: archive.extractfile(m).read() for m in archive.getmembers() if m.isfile()
+        }
+        assert len(members) == num_groups
+        assert members["f_000.txt"] == b"content-0"
+        assert members["f_069.txt"] == b"content-69"
+    assert list(job_dir.iterdir()) == [Path(output)]

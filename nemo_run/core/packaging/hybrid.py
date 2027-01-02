@@ -14,13 +14,18 @@
 # limitations under the License.
 
 import os
-import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict
 
 from invoke.context import Context
 
+from nemo_run.core.packaging._streaming import (
+    atomic_output_file,
+    open_gzip_tar_writer,
+    open_tar_reader,
+    stream_remap_tar,
+    write_empty_tar,
+)
 from nemo_run.core.packaging.base import Packager
 
 
@@ -35,7 +40,7 @@ class HybridPackager(Packager):
     directly at the root of the final archive (i.e. without being nested in a subfolder).
     """
 
-    sub_packagers: Dict[str, Packager] = field(default_factory=dict)
+    sub_packagers: dict[str, Packager] = field(default_factory=dict)
     extract_at_root: bool = False
 
     def package(self, path: Path, job_dir: str, name: str) -> str:
@@ -43,46 +48,23 @@ class HybridPackager(Packager):
         if os.path.exists(final_tar_gz):
             return final_tar_gz
 
-        # Create an empty tar to append packaged files from each sub-packager
-        tmp_tar = final_tar_gz + ".tmp"
-        ctx = Context()
-        ctx.run(f"tar -cf {shlex.quote(tmp_tar)} --files-from /dev/null")
+        with atomic_output_file(final_tar_gz) as raw_out, open_gzip_tar_writer(raw_out) as out_fp:
+            for folder_name, packager in self.sub_packagers.items():
+                subarchive_path = packager.package(path, job_dir, f"{name}_{folder_name}")
+                if not subarchive_path:
+                    continue
 
-        # For each subpackager, run its .package() method,
-        # extract the content and add it to the final tar
-        for folder_name, packager in self.sub_packagers.items():
-            subarchive_path = packager.package(path, job_dir, f"{name}_{folder_name}")
+                prefix = None if self.extract_at_root else folder_name.rstrip("/")
+                try:
+                    with open_tar_reader(subarchive_path) as in_fp:
+                        stream_remap_tar(in_fp, out_fp, prefix=prefix)
+                finally:
+                    if os.path.exists(subarchive_path):
+                        os.remove(subarchive_path)
 
-            # Create a temp folder, extract subarchive content into it,
-            # then add that folder to the final tar under the desired subpath
-            tmp_extract_dir = os.path.join(job_dir, f"__extract_{folder_name}")
-            os.makedirs(tmp_extract_dir, exist_ok=True)
-
-            ctx.run(f"tar -xf {shlex.quote(subarchive_path)} -C {shlex.quote(tmp_extract_dir)}")
-
-            # If extract_at_root is True then add files directly to the archive root.
-            # Otherwise, add them under a subfolder named after the key.
-            if self.extract_at_root:
-                ctx.run(f"tar -rf {shlex.quote(tmp_tar)} -C {shlex.quote(tmp_extract_dir)} .")
-            else:
-                sysname = os.uname().sysname
-                if sysname == "Darwin":
-                    # BSD tar uses the -s option with a chosen delimiter (here we use a comma)
-                    # The first -s replaces an entry that is exactly "."
-                    # The second -s replaces entries starting with "./" (i.e. files inside)
-                    transform_option = f"-s ',^\\.$,{folder_name},' -s ',^\\./,{folder_name}/,'"
-                else:
-                    transform_option = f"--transform='s,^,{folder_name}/,'"
-                ctx.run(
-                    f"tar {transform_option} -rf {shlex.quote(tmp_tar)}"
-                    f" -C {shlex.quote(tmp_extract_dir)} ."
-                )
-
-            ctx.run(f"rm -rf {shlex.quote(tmp_extract_dir)}")
-            ctx.run(f"rm {shlex.quote(subarchive_path)}")
-
-        # Finally, compress the combined tar
-        ctx.run(f"gzip -c {shlex.quote(tmp_tar)} > {shlex.quote(final_tar_gz)}")
-        ctx.run(f"rm {shlex.quote(tmp_tar)}")
+            write_empty_tar(out_fp)
 
         return final_tar_gz
+
+
+__all__ = ["Context", "HybridPackager"]
