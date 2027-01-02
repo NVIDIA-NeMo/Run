@@ -93,7 +93,7 @@ class ConfigSerializer:
         from pathlib import Path
 
         yaml_str = self.serialize_yaml(cfg)
-        Path(output_path).write_text(yaml_str)
+        Path(output_path).write_text(yaml_str, encoding="utf-8")
 
     def deserialize_yaml(self, serialized: str) -> config_lib.Buildable:
         """Deserialize a YAML string into a Buildable object.
@@ -129,7 +129,7 @@ class ConfigSerializer:
         from pathlib import Path
 
         json_str = self.serialize_json(cfg)
-        Path(output_path).write_text(json_str)
+        Path(output_path).write_text(json_str, encoding="utf-8")
 
     def deserialize_json(self, serialized: str) -> config_lib.Buildable:
         """Deserialize a JSON string into a Buildable object.
@@ -166,7 +166,7 @@ class ConfigSerializer:
         from pathlib import Path
 
         toml_str = self.serialize_toml(cfg)
-        Path(output_path).write_text(toml_str)
+        Path(output_path).write_text(toml_str, encoding="utf-8")
 
     def deserialize_toml(self, serialized: str) -> config_lib.Buildable:
         """Deserialize a TOML string into a Buildable object.
@@ -191,7 +191,7 @@ class ConfigSerializer:
         """
         from pathlib import Path
 
-        yaml_str = Path(input_path).read_text()
+        yaml_str = Path(input_path).read_text(encoding="utf-8")
         return self.deserialize_yaml(yaml_str)
 
     def load_json(self, input_path: str | Path) -> config_lib.Buildable:
@@ -205,7 +205,7 @@ class ConfigSerializer:
         """
         from pathlib import Path
 
-        json_str = Path(input_path).read_text()
+        json_str = Path(input_path).read_text(encoding="utf-8")
         return self.deserialize_json(json_str)
 
     def load_toml(self, input_path: str | Path) -> config_lib.Buildable:
@@ -219,7 +219,7 @@ class ConfigSerializer:
         """
         from pathlib import Path
 
-        toml_str = Path(input_path).read_text()
+        toml_str = Path(input_path).read_text(encoding="utf-8")
         return self.deserialize_toml(toml_str)
 
     def load(self, input_path: str | Path) -> config_lib.Buildable:
@@ -290,13 +290,13 @@ class ConfigSerializer:
         extension = path.suffix.lower()
 
         if extension in (".yaml", ".yml"):
-            with open(path, "r") as f:
+            with open(path, "r", encoding="utf-8") as f:
                 return yaml.safe_load(f)
         elif extension == ".json":
-            with open(path, "r") as f:
+            with open(path, "r", encoding="utf-8") as f:
                 return json.load(f)
         elif extension == ".toml":
-            with open(path, "r") as f:
+            with open(path, "r", encoding="utf-8") as f:
                 return yaml_to_dict(toml_to_yaml(f.read()))
         else:
             raise ValueError(
@@ -356,7 +356,7 @@ class ConfigSerializer:
                 )
 
         # Write to the file using the appropriate format
-        with open(path, "w") as f:
+        with open(path, "w", encoding="utf-8") as f:
             if file_format == "yaml":
                 yaml.safe_dump(data, f)
             elif file_format == "json":

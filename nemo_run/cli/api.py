@@ -1789,7 +1789,7 @@ def _serialize_configuration(
             if verbose and console:
                 format_ext = format.lower() if format else "yaml"
                 # Read the file to display its contents
-                with open(file_path, "r") as f:
+                with open(file_path, "r", encoding="utf-8") as f:
                     file_content = f.read()
 
                 # Display the content with syntax highlighting
