@@ -13,15 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import json
 import os
 import pprint
-import shutil
-import tempfile
 import warnings
 from dataclasses import asdict
 from datetime import datetime
-from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
 from torchx.schedulers.api import (
@@ -50,17 +46,20 @@ from nemo_run.config import get_nemorun_home
 from nemo_run.core.execution.base import Executor
 from nemo_run.core.execution.local import LocalExecutor
 from nemo_run.run import experiment as run_experiment
-from nemo_run.run.torchx_backend.schedulers.api import SchedulerMixin
+from nemo_run.run.torchx_backend.schedulers.api import (
+    SchedulerMixin,
+    read_json_job_store,
+    update_json_job_store,
+)
 
-try:
-    import fcntl
+_DEFAULT_LOCAL_JOB_DIRS = os.path.join(get_nemorun_home(), ".local_jobs.json")
+LOCAL_JOB_DIRS = _DEFAULT_LOCAL_JOB_DIRS
 
-    FCNTL_AVAILABLE = True
-except ModuleNotFoundError:
-    fcntl = None
-    FCNTL_AVAILABLE = False
 
-LOCAL_JOB_DIRS = os.path.join(get_nemorun_home(), ".local_jobs.json")
+def _resolve_job_dirs_path() -> str:
+    if LOCAL_JOB_DIRS != _DEFAULT_LOCAL_JOB_DIRS:
+        return os.fspath(LOCAL_JOB_DIRS)
+    return os.path.join(get_nemorun_home(), ".local_jobs.json")
 
 
 class PersistentLocalScheduler(SchedulerMixin, LocalScheduler):  # type: ignore
@@ -136,17 +135,18 @@ class PersistentLocalScheduler(SchedulerMixin, LocalScheduler):  # type: ignore
 
             return resp
 
-        saved_apps = _get_job_dirs()
-        if (app_id not in self._apps) and (app_id in saved_apps):
-            resp = DescribeAppResponse()
-            resp.app_id = app_id
-            resp.roles = [
-                Role(name=name, image="") for name in saved_apps[app_id].role_replicas.keys()
-            ]
-            resp.state = saved_apps[app_id].state
-            resp.num_restarts = 0
-            resp.ui_url = f"file://{saved_apps[app_id].log_dir}"
-            return resp
+        if app_id not in self._apps:
+            saved_apps = _get_job_dirs(app_id=app_id)
+            if app_id in saved_apps:
+                resp = DescribeAppResponse()
+                resp.app_id = app_id
+                resp.roles = [
+                    Role(name=name, image="") for name in saved_apps[app_id].role_replicas.keys()
+                ]
+                resp.state = saved_apps[app_id].state
+                resp.num_restarts = 0
+                resp.ui_url = f"file://{saved_apps[app_id].log_dir}"
+                return resp
 
     def log_iter(
         self,
@@ -168,7 +168,7 @@ class PersistentLocalScheduler(SchedulerMixin, LocalScheduler):  # type: ignore
         if app_id in self._apps:
             app = self._apps[app_id]
         else:
-            saved_apps = _get_job_dirs()
+            saved_apps = _get_job_dirs(app_id=app_id)
             app = saved_apps[app_id]
 
         STREAM_FILES = {
@@ -210,66 +210,47 @@ def create_scheduler(
 
 
 def _save_job_dir(apps: dict[str, _LocalAppDef]) -> None:
-    original_apps = {}
-    if not os.path.isfile(LOCAL_JOB_DIRS):
-        os.makedirs(os.path.dirname(LOCAL_JOB_DIRS), exist_ok=True)
-        Path(LOCAL_JOB_DIRS).touch()
+    if not apps:
+        return
 
-    with open(LOCAL_JOB_DIRS, "r+") as f:
-        if FCNTL_AVAILABLE:
-            assert fcntl
-            fcntl.flock(f, fcntl.LOCK_EX)
+    new_apps = {
+        app_id: [
+            app_def.state.name,
+            app_def.id,
+            app_def.log_dir,
+            list(app_def.role_replicas.keys()),
+        ]
+        for app_id, app_def in apps.items()
+    }
 
-        try:
-            try:
-                original_apps = json.load(f)
-            except Exception:
-                original_apps = {}
+    def _update(original_apps: dict[str, Any]) -> bool:
+        if all(original_apps.get(app_id) == entry for app_id, entry in new_apps.items()):
+            return False
+        original_apps.update(new_apps)
+        return True
 
-            new_apps = {
-                app_id: (
-                    app_def.state.name,
-                    app_def.id,
-                    app_def.log_dir,
-                    list(app_def.role_replicas.keys()),
-                )
-                for app_id, app_def in apps.items()
-            }
-            final_apps = original_apps | new_apps
-
-            with tempfile.NamedTemporaryFile(mode="w+") as fp:
-                json.dump(final_apps, fp)
-                fp.flush()
-
-                shutil.copy(fp.name, LOCAL_JOB_DIRS)
-                fp.close()
-        finally:
-            if FCNTL_AVAILABLE:
-                assert fcntl
-                fcntl.flock(f, fcntl.LOCK_UN)
+    update_json_job_store(_resolve_job_dirs_path(), _update)
 
 
-def _get_job_dirs() -> dict[str, _LocalAppDef]:
-    try:
-        with open(LOCAL_JOB_DIRS, "r") as f:
-            apps: dict[str, tuple[str, str, str, list[str]]] = json.load(f)
-    except FileNotFoundError:
-        return {}
+def _get_job_dirs(app_id: Optional[str] = None) -> dict[str, _LocalAppDef]:
+    apps = read_json_job_store(_resolve_job_dirs_path())
+    if app_id is not None:
+        entry = apps.get(app_id)
+        items = [(app_id, entry)] if isinstance(entry, (list, tuple)) else []
+    else:
+        items = list(apps.items())
 
-    out = {}
-    for app_id, app_details in apps.items():
-        if len(app_details) != 4:
+    out: dict[str, _LocalAppDef] = {}
+    for key, app_details in items:
+        if not isinstance(app_details, (list, tuple)) or len(app_details) != 4:
             continue
 
-        state_name = app_details[0]
+        state_name, saved_id, log_dir, role_names = app_details
         state = AppState[state_name]
-        app_id = app_details[1]
-        log_dir = app_details[2]
-        role_names = app_details[3]
-        app_def = _LocalAppDef(id=app_id, log_dir=log_dir)
+        app_def = _LocalAppDef(id=saved_id, log_dir=log_dir)
         for role in role_names:
             app_def.role_replicas[role] = []
         app_def.set_state(state)
 
-        out[app_id] = app_def
+        out[saved_id] = app_def
     return out

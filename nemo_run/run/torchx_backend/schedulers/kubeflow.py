@@ -13,17 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import json
 import logging
 import os
-import shutil
-import tempfile
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
 from typing import Any, Iterable, Optional
 
-import fiddle as fdl
 import fiddle._src.experimental.dataclasses as fdl_dc
 from torchx.schedulers.api import (
     AppDryRunInfo,
@@ -39,9 +34,22 @@ from nemo_run.config import get_nemorun_home
 from nemo_run.core.execution.base import Executor
 from nemo_run.core.execution.kubeflow import KubeflowExecutor, KubeflowJobState
 from nemo_run.core.serialization.zlib_json import ZlibJSONSerializer
-from nemo_run.run.torchx_backend.schedulers.api import SchedulerMixin
+from nemo_run.run.torchx_backend.schedulers.api import (
+    SchedulerMixin,
+    deserialize_job_entries,
+    read_json_job_store,
+    update_json_job_store,
+)
 
-KUBEFLOW_JOB_DIRS = os.path.join(get_nemorun_home(), ".kubeflow_jobs.json")
+_DEFAULT_KUBEFLOW_JOB_DIRS = os.path.join(get_nemorun_home(), ".kubeflow_jobs.json")
+KUBEFLOW_JOB_DIRS = _DEFAULT_KUBEFLOW_JOB_DIRS
+
+
+def _resolve_job_dirs_path() -> str:
+    if KUBEFLOW_JOB_DIRS != _DEFAULT_KUBEFLOW_JOB_DIRS:
+        return os.fspath(KUBEFLOW_JOB_DIRS)
+    return os.path.join(get_nemorun_home(), ".kubeflow_jobs.json")
+
 
 KUBEFLOW_STATES: dict[Optional[KubeflowJobState], AppState] = {
     KubeflowJobState.CREATED: AppState.SUBMITTED,
@@ -132,7 +140,7 @@ class KubeflowScheduler(SchedulerMixin, Scheduler[dict[str, str]]):  # type: ign
         return app_id
 
     def describe(self, app_id: str) -> Optional[DescribeAppResponse]:
-        stored_data = _get_job_dirs()
+        stored_data = _get_job_dirs(app_id=app_id)
         job_info = stored_data.get(app_id)
         parts = app_id.split("___")
         role_name = parts[1] if len(parts) > 1 else app_id
@@ -179,7 +187,7 @@ class KubeflowScheduler(SchedulerMixin, Scheduler[dict[str, str]]):  # type: ign
         should_tail: bool = False,
         streams: Optional[Stream] = None,
     ) -> Iterable[str]:
-        stored_data = _get_job_dirs()
+        stored_data = _get_job_dirs(app_id=app_id)
         job_info = stored_data.get(app_id)
         if not job_info:
             return []
@@ -206,7 +214,7 @@ class KubeflowScheduler(SchedulerMixin, Scheduler[dict[str, str]]):  # type: ign
         return logs
 
     def _cancel_existing(self, app_id: str) -> None:
-        stored_data = _get_job_dirs()
+        stored_data = _get_job_dirs(app_id=app_id)
         job_info = stored_data.get(app_id)
         if not job_info:
             return None
@@ -230,50 +238,24 @@ def create_scheduler(session_name: str, **kwargs: Any) -> KubeflowScheduler:
 def _save_job_dir(
     app_id: str, job_status: str, executor: KubeflowExecutor, job_name: str = ""
 ) -> None:
-    original_apps = {}
-    job_dirs_path = os.path.join(get_nemorun_home(), ".kubeflow_jobs.json")
-    os.makedirs(os.path.dirname(job_dirs_path), exist_ok=True)
-    if not os.path.isfile(job_dirs_path):
-        Path(job_dirs_path).touch()
-
     serializer = ZlibJSONSerializer()
-    with open(job_dirs_path, "r+") as f:
-        try:
-            original_apps = json.load(f)
-        except Exception:
-            original_apps = {}
+    app = {
+        "job_status": job_status,
+        "job_name": job_name,
+        "executor": serializer.serialize(
+            fdl_dc.convert_dataclasses_to_configs(executor, allow_post_init=True)
+        ),
+    }
 
-        app = {
-            "job_status": job_status,
-            "job_name": job_name,
-            "executor": serializer.serialize(
-                fdl_dc.convert_dataclasses_to_configs(executor, allow_post_init=True)
-            ),
-        }
+    def _update(original_apps: dict[str, Any]) -> bool:
+        if original_apps.get(app_id) == app:
+            return False
         original_apps[app_id] = app
+        return True
 
-        with tempfile.NamedTemporaryFile(mode="w+", delete=False) as fp:
-            json.dump(original_apps, fp)
-            temp_path = fp.name
-
-        f.close()
-        shutil.move(temp_path, job_dirs_path)
+    update_json_job_store(_resolve_job_dirs_path(), _update)
 
 
-def _get_job_dirs() -> dict[str, dict[str, Any]]:
-    job_dirs_path = os.path.join(get_nemorun_home(), ".kubeflow_jobs.json")
-    if not os.path.isfile(job_dirs_path):
-        return {}
-    with open(job_dirs_path, "r") as f:
-        data = json.load(f)
-
-    serializer = ZlibJSONSerializer()
-    for app in data.values():
-        try:
-            cfg = serializer.deserialize(app["executor"])
-            app["executor"] = fdl.build(cfg)
-        except Exception as e:
-            log.debug("Failed to deserialize executor: %s", e)
-            continue
-
-    return data
+def _get_job_dirs(app_id: Optional[str] = None) -> dict[str, dict[str, Any]]:
+    data = read_json_job_store(_resolve_job_dirs_path())
+    return deserialize_job_entries(data, app_id=app_id)

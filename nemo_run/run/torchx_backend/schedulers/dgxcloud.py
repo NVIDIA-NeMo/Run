@@ -13,17 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import json
 import logging
 import os
-import shutil
-import tempfile
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
 from typing import Any, Iterable, Optional
 
-import fiddle as fdl
 import fiddle._src.experimental.dataclasses as fdl_dc
 from torchx.schedulers.api import (
     AppDryRunInfo,
@@ -39,10 +34,23 @@ from nemo_run.config import get_nemorun_home
 from nemo_run.core.execution.base import Executor
 from nemo_run.core.execution.dgxcloud import DGXCloudExecutor, DGXCloudRequest, DGXCloudState
 from nemo_run.core.serialization.zlib_json import ZlibJSONSerializer
-from nemo_run.run.torchx_backend.schedulers.api import SchedulerMixin
+from nemo_run.run.torchx_backend.schedulers.api import (
+    SchedulerMixin,
+    deserialize_job_entries,
+    read_json_job_store,
+    update_json_job_store,
+)
 
 # Local placeholder for storing DGX job states
-DGX_JOB_DIRS = os.path.join(get_nemorun_home(), ".dgx_jobs.json")
+_DEFAULT_DGX_JOB_DIRS = os.path.join(get_nemorun_home(), ".dgx_jobs.json")
+DGX_JOB_DIRS = _DEFAULT_DGX_JOB_DIRS
+
+
+def _resolve_job_dirs_path() -> str:
+    if DGX_JOB_DIRS != _DEFAULT_DGX_JOB_DIRS:
+        return os.fspath(DGX_JOB_DIRS)
+    return os.path.join(get_nemorun_home(), ".dgx_jobs.json")
+
 
 # Example mapping from some DGX statuses to the TorchX AppState
 DGX_STATES: dict[DGXCloudState, AppState] = {
@@ -129,7 +137,9 @@ class DGXCloudScheduler(SchedulerMixin, Scheduler[dict[str, str]]):  # type: ign
         return AppDryRunInfo(
             DGXRequest(app=app, executor=executor, cmd=cmd, name=role.name),
             # Minimal function to show the config, if any
-            lambda req: f"DGX job for app: {req.app.name}, cmd: {' '.join(cmd)}, executor: {executor}",
+            lambda req: (
+                f"DGX job for app: {req.app.name}, cmd: {' '.join(cmd)}, executor: {executor}"
+            ),
         )
 
     def schedule(self, dryrun_info: AppDryRunInfo[DGXRequest]) -> str:
@@ -171,7 +181,7 @@ class DGXCloudScheduler(SchedulerMixin, Scheduler[dict[str, str]]):  # type: ign
         returns None.
         """
         # We split out the stored values from the JSON file
-        stored_data = _get_job_dirs()
+        stored_data = _get_job_dirs(app_id=app_id)
         job_info = stored_data.get(app_id)
         parts = app_id.split("___")
         role_name = parts[1] if len(parts) > 1 else app_id
@@ -217,8 +227,10 @@ class DGXCloudScheduler(SchedulerMixin, Scheduler[dict[str, str]]):  # type: ign
         should_tail: bool = False,
         streams: Optional[Stream] = None,
     ) -> Iterable[str]:
-        stored_data = _get_job_dirs()
+        stored_data = _get_job_dirs(app_id=app_id)
         job_info = stored_data.get(app_id)
+        if not job_info:
+            return [""]
         job_id = job_info.get("job_id") or app_id.split("___")[-1]
         executor: Optional[DGXCloudExecutor] = job_info.get("executor", None)  # type: ignore
         if not executor:
@@ -240,8 +252,10 @@ class DGXCloudScheduler(SchedulerMixin, Scheduler[dict[str, str]]):  # type: ign
         """
         Cancels the job by calling the DGXExecutor's cancel method.
         """
-        stored_data = _get_job_dirs()
+        stored_data = _get_job_dirs(app_id=app_id)
         job_info = stored_data.get(app_id)
+        if not job_info:
+            return None
         job_id = job_info.get("job_id") or app_id.split("___")[-1]
         executor: DGXCloudExecutor = job_info.get("executor", None)  # type: ignore
         if not executor:
@@ -263,53 +277,29 @@ def _save_job_dir(
     app_id: str, job_status: str, executor: DGXCloudExecutor, job_id: str = ""
 ) -> None:
     """
-    Saves or updates local record of job status in JSON for demonstration.
+    Saves or updates local record of job status in JSON.
     """
-    original_apps = {}
-    os.makedirs(os.path.dirname(DGX_JOB_DIRS), exist_ok=True)
-    if not os.path.isfile(DGX_JOB_DIRS):
-        os.makedirs(os.path.dirname(DGX_JOB_DIRS), exist_ok=True)
-        Path(DGX_JOB_DIRS).touch()
-
     serializer = ZlibJSONSerializer()
-    with open(DGX_JOB_DIRS, "r+") as f:
-        try:
-            original_apps = json.load(f)
-        except Exception:
-            original_apps = {}
+    app = {
+        "job_status": job_status,
+        "job_id": job_id,
+        "executor": serializer.serialize(
+            fdl_dc.convert_dataclasses_to_configs(executor, allow_post_init=True)
+        ),
+    }
 
-        app = {
-            "job_status": job_status,
-            "job_id": job_id,
-            "executor": serializer.serialize(
-                fdl_dc.convert_dataclasses_to_configs(executor, allow_post_init=True)
-            ),
-        }
+    def _update(original_apps: dict[str, Any]) -> bool:
+        if original_apps.get(app_id) == app:
+            return False
         original_apps[app_id] = app
+        return True
 
-        with tempfile.NamedTemporaryFile(mode="w+", delete=False) as fp:
-            json.dump(original_apps, fp)
-            temp_path = fp.name
-
-        f.close()
-        shutil.move(temp_path, DGX_JOB_DIRS)
+    update_json_job_store(_resolve_job_dirs_path(), _update)
 
 
-def _get_job_dirs() -> dict[str, dict[str, str]]:
+def _get_job_dirs(app_id: Optional[str] = None) -> dict[str, dict[str, Any]]:
     """
-    Retrieves local record of job status in JSON for demonstration.
+    Retrieves local record of job status in JSON.
     """
-    if not os.path.isfile(DGX_JOB_DIRS):
-        return {}
-    with open(DGX_JOB_DIRS, "r") as f:
-        data = json.load(f)
-
-    serializer = ZlibJSONSerializer()
-    for app in data.values():
-        try:
-            app["executor"] = fdl.build(serializer.deserialize(app["executor"]))
-        except Exception as e:
-            log.debug(f"Failed to deserialize executor: {e}")
-            continue
-
-    return data
+    data = read_json_job_store(_resolve_job_dirs_path())
+    return deserialize_job_entries(data, app_id=app_id)

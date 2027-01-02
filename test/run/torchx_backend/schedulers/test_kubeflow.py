@@ -506,3 +506,42 @@ def test_get_job_dirs_skips_corrupt_entries(tmp_path):
     # Should not raise; corrupt entry is skipped (executor stays as string or is absent)
     result = _get_job_dirs()
     assert "bad_app" in result
+
+
+def test_save_and_get_job_dirs_concurrent_and_targeted(executor, tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from nemo_run.core.serialization.zlib_json import ZlibJSONSerializer
+    from nemo_run.run.torchx_backend.schedulers import kubeflow as kf_mod
+
+    store = tmp_path / ".kubeflow_jobs.json"
+    store.write_text("")
+    monkeypatch.setattr(kf_mod, "KUBEFLOW_JOB_DIRS", str(store))
+
+    assert kf_mod._get_job_dirs() == {}
+
+    def worker(tid: int):
+        for i in range(5):
+            app_id = f"exp_{tid}___role___job_{i}"
+            kf_mod._save_job_dir(app_id, "Created", executor, job_name=f"job_{i}")
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        list(pool.map(worker, range(6)))
+
+    all_jobs = kf_mod._get_job_dirs()
+    assert len(all_jobs) == 30
+
+    target = "exp_3___role___job_2"
+    with mock.patch.object(
+        ZlibJSONSerializer, "deserialize", wraps=ZlibJSONSerializer().deserialize
+    ) as mock_deser:
+        one = kf_mod._get_job_dirs(app_id=target)
+        assert list(one.keys()) == [target]
+        assert isinstance(one[target]["executor"], KubeflowExecutor)
+        assert mock_deser.call_count == 1
+
+    assert kf_mod._get_job_dirs(app_id="missing") == {}
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        ".kubeflow_jobs.json",
+        ".kubeflow_jobs.json.lock",
+    ]
