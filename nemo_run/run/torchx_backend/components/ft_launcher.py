@@ -53,6 +53,7 @@ def ft_launcher(
     log_level: Optional[str] = None,
     max_restarts: Optional[int] = None,
     dgxc: bool = False,
+    lepton: bool = False,
     use_env: bool = False,
 ) -> specs.AppDef:
     torchrun_component = torchrun.torchrun(
@@ -75,6 +76,7 @@ def ft_launcher(
         debug=debug,
         max_retries=max_retries,
         dgxc=dgxc,
+        lepton=lepton,
         use_env=use_env,
     )
 
